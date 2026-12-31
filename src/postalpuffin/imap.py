@@ -1,0 +1,356 @@
+"""Opérations IMAP. Aucune commande d'envoi ou de purge."""
+
+import base64
+import datetime as dt
+import hashlib
+import json
+import re
+import secrets
+import time
+from email import message_from_bytes, policy
+from html.parser import HTMLParser
+
+
+class Plain(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.words, self.hidden = [], 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("style", "script", "head"):
+            self.hidden += 1
+
+    def handle_endtag(self, tag):
+        if tag in ("style", "script", "head"):
+            self.hidden = max(0, self.hidden - 1)
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.words.append(data)
+
+
+def clean(value, size=160):
+    return " ".join(re.sub(r"[\x00-\x1f\u202a-\u202e\u2066-\u2069]", " ", str(value)).split())[
+        :size
+    ]
+
+
+def decode(raw, body):
+    mail = message_from_bytes(raw, policy=policy.default)
+    result = {k: clean(mail.get(k, "")) for k in ("From", "Subject", "Date")}
+    if body:
+        part = mail.get_body(preferencelist=("plain", "html"))
+        value = ""
+        if part:
+            value = (part.get_payload(decode=True) or b"").decode(
+                part.get_content_charset() or "utf8", "replace"
+            )
+            if part.get_content_type() == "text/html":
+                parser = Plain()
+                parser.feed(value)
+                value = " ".join(parser.words)
+        result["extrait"] = (
+            clean(value, 24000) or "[aucun texte disponible dans le début du message]"
+        )
+    return result
+
+
+def ok(reply):
+    if reply[0] != "OK":
+        raise RuntimeError("Le serveur a refusé cette opération.")
+    return reply[1]
+
+
+def ensure(cond, msg):
+    if not cond:
+        raise RuntimeError(msg)
+
+
+def quote(s):
+    ensure(not re.search(r"[\x00-\x1f\x7f]", s), "Caractère interdit.")
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def wire(s):
+    def enc(m):
+        return (
+            "&"
+            + base64.b64encode(m[0].encode("utf-16be")).decode().rstrip("=").replace("/", ",")
+            + "-"
+        )
+
+    return re.sub(r"[^\x20-\x7e]+", enc, s.replace("&", "&-"))
+
+
+def human(s):
+    def dec(m):
+        return base64.b64decode(m[1].replace(",", "/") + "===").decode("utf-16be") if m[1] else "&"
+
+    return re.sub(r"&([A-Za-z0-9+,]*)-", dec, s)
+
+
+def datearg(s):
+    d = dt.date.fromisoformat(s)
+    return f"{d.day:02}-{('Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec').split()[d.month - 1]}-{d.year}"
+
+
+def folders(c):
+    result = {}
+    for row in ok(c.list()):
+        if not row:
+            continue
+        if isinstance(row, tuple):
+            row = row[0].rsplit(b" ", 1)[0] + b" " + row[1]
+        m = re.fullmatch(rb'\((.*?)\) (?:NIL|"(?:\\.|[^"])*") (.+)', row)
+        if not m or b"\\noselect" in m[1].lower().split():
+            continue
+        raw = m[2].decode("ascii")
+        if raw.startswith('"'):
+            raw = re.sub(r"\\(.)", r"\1", raw[1:-1])
+        name = human(raw)
+        if name.upper() == "INBOX":
+            name = "INBOX"
+        ensure(wire(name) == raw or name == "INBOX", "Encodage de dossier non pris en charge.")
+        result[name] = m[1].decode("ascii").lower().split()
+    return result
+
+
+def headers(c, ids):
+    result = {}
+    for start in range(0, len(ids), 30):
+        seq = ",".join(map(str, ids[start : start + 30]))
+        rows = ok(
+            c.uid(
+                "FETCH",
+                seq,
+                "(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID LIST-ID LIST-UNSUBSCRIBE)])",
+            )
+        )
+        for index, row in enumerate(rows):
+            if not isinstance(row, tuple):
+                continue
+            tail = (
+                rows[index + 1]
+                if index + 1 < len(rows) and isinstance(rows[index + 1], bytes)
+                else b""
+            )
+            match = re.search(rb"\bUID +(\d+)", row[0] + b" " + tail)
+            if not match:
+                continue
+            uid = int(match[1])
+            msg = message_from_bytes(row[1], policy=policy.default)
+            ensure(uid not in result, "Réponse IMAP ambiguë.")
+            result[uid] = {k: clean(msg.get(k, "")) for k in ("From", "Subject", "Date")}
+            result[uid]["liste_diffusion"] = bool(msg.get("List-ID") or msg.get("List-Unsubscribe"))
+            result[uid]["empreinte"] = hashlib.sha256(row[1]).hexdigest()
+    ensure(set(result) == set(ids), "Messages modifiés ou indisponibles. Relancez la recherche.")
+    return result
+
+
+def select(c, folder, write=False):
+    ok(c.select(quote(wire(folder)), readonly=not write))
+    return int(c.response("UIDVALIDITY")[1][0])
+
+
+def search(c, *args):
+    return [int(i) for i in ok(c.uid("SEARCH", None, *args))[0].split()]
+
+
+class Mail:
+    def __init__(self, c, profile, account, db, confirm):
+        self.c, self.profile, self.account, self.db, self.confirm = c, profile, account, db, confirm
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY, compte TEXT, genre TEXT, t INTEGER, data TEXT)"
+        )
+        db.execute("DELETE FROM journal WHERE genre='liste' AND t<?", (time.time() - 900,))
+        db.commit()
+
+    def save(self, genre, data, ident=None):
+        ident = ident or secrets.token_hex(10)
+        self.db.execute(
+            "INSERT OR REPLACE INTO journal VALUES(?,?,?,?,?)",
+            (ident, self.account, genre, int(time.time()), json.dumps(data)),
+        )
+        self.db.commit()
+        return ident
+
+    def load(self, ident, genre):
+        row = self.db.execute(
+            "SELECT data,t FROM journal WHERE compte=? AND id=? AND genre=?",
+            (self.account, ident, genre),
+        ).fetchone()
+        ensure(
+            row and (genre != "liste" or time.time() - row[1] < 900),
+            "Référence inconnue, expirée ou autre compte.",
+        )
+        return json.loads(row[0])
+
+    def history(self):
+        rows = self.db.execute(
+            "SELECT id,t,data FROM journal WHERE compte=? AND genre='lot' ORDER BY rowid DESC LIMIT 20",
+            (self.account,),
+        )
+        result = []
+        for i, t, d in rows:
+            data = json.loads(d)
+            if "changements" in data:
+                data["uids"] = list(data.pop("changements"))
+            else:
+                data["uids_destination"] = list(data.pop("nouveaux", {}))
+            result.append(dict(lot=i, date=dt.datetime.fromtimestamp(t).isoformat(), **data))
+        return result
+
+    def run(self, action, **p):
+        c = self.c
+        if action == "historique":
+            return self.history()
+        fs = folders(c)
+        trash = [f for f in fs if "\\trash" in fs[f]]
+        configured = self.profile.get("corbeille", "")
+        if not trash and configured in fs and configured.upper() != "INBOX":
+            trash = [configured]
+        reserved = {"trash", "corbeille", "deleted items", "bin", "deleted messages"} | {
+            t.casefold() for t in trash
+        }
+        if action == "dossiers":
+            return dict(
+                dossiers=list(fs),
+                corbeilles=trash,
+                move=b"MOVE" in ok(c.capability())[0].upper().split(),
+            )
+        if action == "rechercher":
+            src = p.get("dossier", "INBOX")
+            ensure(src in fs, "Dossier inconnu.")
+            v = select(c, src)
+            n = p.get("nombre", 10)
+            offset = p.get("decalage", 0)
+            ensure(1 <= n <= 100 and offset >= 0, "Taille ou décalage invalide.")
+            args = []
+            for key, op in [("depuis", "SINCE"), ("avant", "BEFORE")]:
+                if p.get(key):
+                    args.extend([op, datearg(p[key])])
+            if p.get("expediteur"):
+                s = p["expediteur"]
+                ensure(s.isascii() and len(s) <= 160, "Utiliser une adresse ASCII pour le filtre.")
+                args.extend(["FROM", quote(s)])
+            if p.get("non_lus"):
+                args.append("UNSEEN")
+            matches = search(c, *(args or ["ALL"]))
+            ids = matches[::-1][offset : offset + n]
+            data = headers(c, ids)
+            key = self.save(
+                "liste", dict(src=src, v=v, ids={i: h.pop("empreinte") for i, h in data.items()})
+            )
+            return dict(
+                liste=key,
+                dossier=src,
+                total=len(matches),
+                messages=[dict(uid=i, **data[i]) for i in ids],
+            )
+        if action == "annuler":
+            lot = self.load(p["lot"], "lot")
+            ensure(lot["etat"] == "vérifié" and not lot.get("annulation_de"), "Lot non annulable.")
+            src, dest = lot["destination"], lot["source"]
+            ensure(
+                dest in fs and select(c, dest) == lot["validite_source"],
+                "Dossier d’origine changé.",
+            )
+            v = lot["validite_destination"]
+            expected = lot["nouveaux"]
+            ids = list(map(int, expected))
+        else:
+            listing = self.load(p["liste"], "liste")
+            src, v, expected = listing["src"], listing["v"], listing["ids"]
+            ids = [p["uid"]] if action == "lire" else p["uids"]
+            ensure(
+                1 <= len(ids) <= 20
+                and len(set(ids)) == len(ids)
+                and all(type(i) is int and str(i) in expected for i in ids),
+                "Choix hors liste, doublon ou plus de 20 messages.",
+            )
+            dest = p.get("destination", "")
+        ensure(src in fs and select(c, src) == v, "Dossier modifié. Recommencer.")
+        data = headers(c, ids)
+        ensure(all(data[i]["empreinte"] == expected[str(i)] for i in ids), "Le contenu a changé.")
+        if action == "lire":
+            rows = ok(c.uid("FETCH", str(ids[0]), "(BODY.PEEK[]<0.1048576>)"))
+            raw = next(x[1] for x in rows if isinstance(x, tuple))
+            return dict(
+                **decode(raw, True),
+                limite="Extrait de 24 000 caractères, premier Mio du message uniquement.",
+            )
+        ensure(action in ("annuler", "deplacer", "corbeille"), "Action inconnue.")
+        if action == "corbeille":
+            ensure(
+                len(trash) == 1 and trash[0].upper() != "INBOX",
+                "Corbeille introuvable ou ambiguë. Vérifiez le profil.",
+            )
+            dest = trash[0]
+        else:
+            ensure(dest.casefold() not in reserved, "Utiliser la commande corbeille.")
+        ensure(
+            src.casefold() != dest.casefold() and dest and clean(dest, 180) == dest,
+            "Destination invalide.",
+        )
+        ensure(
+            dest in fs or (action == "deplacer" and re.fullmatch(r"[\w -]{1,60}", dest)),
+            "Nom de dossier non autorisé.",
+        )
+        ensure(
+            b"MOVE" in ok(c.capability())[0].upper().split(), "MOVE indisponible. Aucun changement."
+        )
+        ensure(
+            len(trash) <= 1 and (action == "annuler" or src.casefold() not in reserved),
+            "Utiliser annuler pour restaurer ce lot.",
+        )
+        if not self.confirm(src, dest, data, action == "corbeille", dest not in fs):
+            return {"etat": "annulé sans modification"}
+        if action != "annuler":
+            self.load(p["liste"], "liste")
+        entry = dict(
+            source=src,
+            destination=dest,
+            validite_source=v,
+            uids=ids,
+            etat="à vérifier",
+            annulation_de=p.get("lot") if action == "annuler" else None,
+        )
+        ref = self.save("lot", entry)
+        try:
+            if dest not in fs:
+                ok(c.create(quote(wire(dest))))
+            ensure(select(c, src, True) == v, "Source modifiée.")
+            ensure(headers(c, ids) == data, "Messages modifiés.")
+            # One UID per MOVE. A COPYUID mapping is required for restoration.
+            new = {}
+            dv = None
+            for i in ids:
+                ok(c.uid("MOVE", str(i), quote(wire(dest))))
+                code = c.response("COPYUID")[1][0]
+                ensure(code, "COPYUID absent.")
+                version, old, newid = map(int, code.split())
+                ensure(
+                    old == i and dv in (None, version) and newid not in new,
+                    "Identifiants incohérents.",
+                )
+                dv = version
+                new[newid] = data[i]["empreinte"]
+                entry["nouveaux"] = new
+                entry["validite_destination"] = dv
+                self.save("lot", entry, ref)
+            ensure(not search(c, "UID", ",".join(map(str, ids))), "Source non vide.")
+            ensure(select(c, dest) == dv, "Destination modifiée.")
+            actual = headers(c, list(new))
+            ensure(all(actual[i]["empreinte"] == new[i] for i in new), "Destination non vérifiée.")
+            entry["etat"] = "vérifié"
+            if action == "annuler":
+                lot["etat"] = "restauré"
+                self.save("lot", lot, p["lot"])
+            self.save("lot", entry, ref)
+        except Exception:
+            return dict(
+                lot=ref,
+                etat="Opération possiblement partielle. Vérifier les deux dossiers avant toute nouvelle action.",
+                correspondances_recues=len(entry.get("nouveaux", {})),
+            )
+        return dict(lot=ref, etat="vérifié", nombre=len(ids), destination=dest)

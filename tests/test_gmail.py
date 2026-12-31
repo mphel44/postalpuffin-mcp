@@ -1,0 +1,216 @@
+"""Tests avec API Google simulée et retour OAuth local, sans compte utilisateur."""
+
+import base64
+import json
+import sqlite3
+import threading
+import unittest
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+import httpx2
+
+from postalpuffin import google_local as google
+from postalpuffin.accounts import fingerprint
+from postalpuffin.gmail_api import Gmail
+
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.flags = {"abc": ["INBOX", "UNREAD"], "def": ["INBOX", "L1"]}
+        self.labels = [
+            dict(name="INBOX", id="INBOX", type="system"),
+            dict(name="TRASH", id="TRASH", type="system"),
+            dict(name="Achats", id="L1", type="user"),
+        ]
+        self.posts = []
+        self.client = httpx.Client(
+            base_url=google.BASE, transport=httpx.MockTransport(self.handler)
+        )
+        self.addCleanup(self.client.close)
+        self.m = Gmail(self.client, {}, "premier", self.db, lambda *a: True)
+
+    def handler(self, r):
+        path = r.url.path.split("/me/")[1]
+
+        def ok(data):
+            return httpx.Response(200, json=data)
+
+        if r.method == "POST":
+            self.posts.append(path)
+            body = json.loads(r.content)
+            if path == "labels":
+                label = dict(name=body["name"], id="L2", type="user")
+                self.labels.append(label)
+                return ok(label)
+            _, mid, op = path.split("/")
+            flags = set(self.flags[mid])
+            if op == "trash":
+                flags.discard("INBOX")
+                flags.add("TRASH")
+            elif op == "untrash":
+                flags.remove("TRASH")
+            else:
+                self.assertEqual(op, "modify")
+                flags.update(body["addLabelIds"])
+                flags.difference_update(body["removeLabelIds"])
+            self.flags[mid] = sorted(flags)
+            return ok({})
+        if path == "labels":
+            return ok({"labels": self.labels})
+        if path == "messages":
+            self.query = r.url.params
+            return ok(
+                {
+                    "messages": [
+                        {"id": i} for i, f in self.flags.items() if self.query["labelIds"] in f
+                    ]
+                }
+            )
+        if path == "profile":
+            return ok({"emailAddress": "test@example.invalid"})
+        mid = path.split("/")[1]
+        if r.url.params["format"] == "raw":
+            return ok({"raw": base64.urlsafe_b64encode(b"Subject: Test\r\n\r\nBonjour").decode()})
+        return ok(
+            dict(
+                id=mid,
+                sizeEstimate=100,
+                labelIds=self.flags[mid],
+                payload={"headers": [{"name": "From", "value": "test@example.invalid"}]},
+            )
+        )
+
+    def listing(self):
+        return self.m.run("rechercher", depuis="2026-03-01", expediteur="test@example.invalid")[
+            "liste"
+        ]
+
+    def test_read(self):
+        key = self.listing()
+        self.assertIn("from:test@example.invalid", self.query["q"])
+        self.assertEqual(self.m.run("lire", liste=key, uid=1)["extrait"], "Bonjour")
+        self.assertFalse(self.posts)
+
+    def test_restore(self):
+        before = dict(self.flags)
+        lot = self.m.run("corbeille", liste=self.listing(), uids=[1, 2])
+        self.assertEqual(lot["etat"], "vérifié")
+        self.assertEqual(self.m.run("annuler", lot=lot["lot"])["etat"], "vérifié")
+        self.assertEqual(before, self.flags)
+        self.assertNotIn("changements", self.m.history()[0])
+
+    def test_labels(self):
+        before = dict(self.flags)
+        for dest in ["Achats", "Factures"]:
+            r = self.m.run("deplacer", liste=self.listing(), uids=[1, 2], destination=dest)
+            self.assertEqual(r["etat"], "vérifié")
+            self.assertEqual(self.m.run("annuler", lot=r["lot"])["etat"], "vérifié")
+            self.assertEqual(before, self.flags)
+
+    def test_deny(self):
+        key = self.listing()
+        self.m.confirm = lambda *a: False
+        self.m.run("deplacer", liste=key, uids=[1], destination="Nouveau")
+        with self.assertRaises(RuntimeError):
+            self.m.run("deplacer", liste=key, uids=[1], destination="TRASH")
+        self.flags["abc"].append("STARRED")
+        with self.assertRaises(RuntimeError):
+            self.m.run("corbeille", liste=key, uids=[1])
+        self.assertFalse(self.posts)
+
+    def test_account(self):
+        key = self.listing()
+        a = dict(type="gmail", adresse="test@example.invalid", nom="gmail")
+        b = dict(a, nom="gmail2")
+        self.assertNotEqual(fingerprint(a), fingerprint(b))
+        with self.assertRaises(RuntimeError):
+            Gmail(self.client, b, fingerprint(b), self.db, None).run("lire", liste=key, uid=1)
+
+    def test_refresh(self):
+        vault = Mock()
+        vault.get_password.return_value = json.dumps(dict(secret="demo", refresh="ref"))
+
+        def handle(r):
+            self.assertEqual(str(r.url), google.TOKEN)
+            params = parse_qs(r.content.decode())
+            self.assertEqual(params["refresh_token"], ["ref"])
+            self.assertEqual(params["client_secret"], ["demo"])
+            return httpx2.Response(
+                200,
+                json=dict(
+                    access_token="access", refresh_token="new", token_type="Bearer", expires_in=3600
+                ),
+            )
+
+        original = google.oauth
+        with patch.object(
+            google,
+            "oauth",
+            side_effect=lambda *a, **k: original(*a, transport=httpx2.MockTransport(handle), **k),
+        ):
+            with google.connect({"client_id": "demo"}, "example", vault) as result:
+                self.assertEqual(result.headers["Authorization"], "Bearer access")
+        self.assertEqual(json.loads(vault.set_password.call_args.args[2])["refresh"], "new")
+
+    def test_login(self):
+        seen = []
+
+        def browser(url):
+            q = parse_qs(urlsplit(url).query)
+            self.assertEqual(q["scope"], [google.SCOPE])
+            self.assertEqual(q["code_challenge_method"], ["S256"])
+
+            def callback():
+                with httpx.Client(trust_env=False) as c:
+                    for state in ["invalid", q["state"][0]]:
+                        seen.append(
+                            c.get(
+                                q["redirect_uri"][0], params={"state": state, "code": "test"}
+                            ).status_code
+                        )
+
+            self.thread = threading.Thread(target=callback)
+            self.thread.start()
+            return True
+
+        def handle(r):
+            q = parse_qs(r.content.decode())
+            self.assertIn("code_verifier", q)
+            self.assertIn("redirect_uri", q)
+            self.assertEqual(q["code"], ["test"])
+            return httpx2.Response(
+                200,
+                json=dict(
+                    access_token="access",
+                    refresh_token="refresh",
+                    token_type="Bearer",
+                    expires_in=3600,
+                ),
+            )
+
+        original = google.oauth
+        with (
+            patch.object(google.webbrowser, "open", browser),
+            patch.object(
+                google,
+                "oauth",
+                side_effect=lambda *a, **k: original(
+                    *a, transport=httpx2.MockTransport(handle), **k
+                ),
+            ),
+        ):
+            self.assertEqual(google.authorize("demo", "secret")["refresh_token"], "refresh")
+        self.thread.join()
+        self.assertEqual(seen, [400, 200])
+
+    def test_incomplete(self):
+        with self.assertRaises(RuntimeError):
+            google.validate({"access_token": "x", "refresh_token": "r", "scope": "openid"})
+
+
+if __name__ == "__main__":
+    unittest.main()

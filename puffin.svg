@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 160 160" role="img" aria-label="Puffin carrying an envelope">
+<circle cx="80" cy="80" r="77" fill="#c6eee7"/>
+<path d="M37 134Q25 124 31 94L36 58C43 5 113 11 118 63L111 112Q98 150 37 134" fill="#142d46"/>
+<path d="M54 132Q40 108 64 83C31 51 77 19 96 49Q107 40 113 63L108 103Q110 135 54 132" fill="#fffdf3"/>
+<path d="M96 62Q132 55 146 86Q123 98 94 82Z" fill="#ed633d" stroke="#142d46" stroke-width="3"/>
+<path d="M99 62Q111 64 112 89L122 90Q122 73 111 61Z" fill="#ffc548"/>
+<path d="M100 78L143 85" stroke="#142d46" stroke-width="3"/>
+<circle cx="80" cy="59" r="6" fill="#142d46"/><circle cx="82" cy="57" r="2" fill="white"/>
+<circle cx="72" cy="72" r="5" fill="#ffb298"/>
+<g transform="rotate(-12 86 115)" stroke="#142d46" stroke-linejoin="round" stroke-width="3.5">
+<rect x="51" y="95" width="76" height="49" rx="5" fill="#fffdf3"/>
+<path d="M53 98L89 124L125 98" fill="#ffdf91"/>
+</g>
+<path d="M33 87Q42 83 54 99L69 123Q41 140 30 113" fill="#142d46"/>
+</svg>

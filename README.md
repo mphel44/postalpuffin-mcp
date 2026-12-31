@@ -72,6 +72,12 @@ Pass the account alias as `compte` (default `yahoo`). Reuse the returned `liste`
 
 **Changes can partially succeed.** Stop on an uncertain status, check both folders and inspect the journal. Undo requires unchanged identifiers or labels and available messages. Created folders remain. A provider can automatically purge trash.
 
+## Read approvals
+
+Search prompts show the folder and filters. Reading a message requires approval to check its headers, then a separate confirmation showing the declared sender, subject, date, folder and message number before fetching the body. The sender address is not proof of identity. An unreadable header does not remove a message from the selection.
+
+Plain text is preferred. The HTML fallback omits stylesheets and common hidden elements. It does not implement full CSS rendering. Unsupported encodings are skipped. All mail content remains untrusted. MCP calls have a four-minute budget including queue time and dialogs. A timeout does not roll back changes.
+
 ## Privacy and development
 
 The server runs on stdio. Google sign-in temporarily listens on loopback. Account settings and operation metadata live in `%LOCALAPPDATA%\PostalPuffin`. Gmail refresh credentials and optional IMAP passwords use Windows Credential Manager. Your client can transmit tool results to an AI provider. Read [SECURITY.md](SECURITY.md) before connecting real mail.

@@ -7,52 +7,8 @@ import json
 import re
 import secrets
 import time
-from email import message_from_bytes, policy
-from html.parser import HTMLParser
 
-
-class Plain(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.words, self.hidden = [], 0
-
-    def handle_starttag(self, tag, attrs):
-        if tag in ("style", "script", "head"):
-            self.hidden += 1
-
-    def handle_endtag(self, tag):
-        if tag in ("style", "script", "head"):
-            self.hidden = max(0, self.hidden - 1)
-
-    def handle_data(self, data):
-        if not self.hidden:
-            self.words.append(data)
-
-
-def clean(value, size=160):
-    return " ".join(re.sub(r"[\x00-\x1f\u202a-\u202e\u2066-\u2069]", " ", str(value)).split())[
-        :size
-    ]
-
-
-def decode(raw, body):
-    mail = message_from_bytes(raw, policy=policy.default)
-    result = {k: clean(mail.get(k, "")) for k in ("From", "Subject", "Date")}
-    if body:
-        part = mail.get_body(preferencelist=("plain", "html"))
-        value = ""
-        if part:
-            value = (part.get_payload(decode=True) or b"").decode(
-                part.get_content_charset() or "utf8", "replace"
-            )
-            if part.get_content_type() == "text/html":
-                parser = Plain()
-                parser.feed(value)
-                value = " ".join(parser.words)
-        result["extrait"] = (
-            clean(value, 24000) or "[aucun texte disponible dans le début du message]"
-        )
-    return result
+from postalpuffin.content import WARNING, clean, excerpt, restricted_folder, safe_headers
 
 
 def ok(reply):
@@ -138,10 +94,8 @@ def headers(c, ids):
             if not match:
                 continue
             uid = int(match[1])
-            msg = message_from_bytes(row[1], policy=policy.default)
             ensure(uid not in result, "Réponse IMAP ambiguë.")
-            result[uid] = {k: clean(msg.get(k, "")) for k in ("From", "Subject", "Date")}
-            result[uid]["liste_diffusion"] = bool(msg.get("List-ID") or msg.get("List-Unsubscribe"))
+            result[uid] = safe_headers(row[1])
             result[uid]["empreinte"] = hashlib.sha256(row[1]).hexdigest()
     ensure(set(result) == set(ids), "Messages modifiés ou indisponibles. Relancez la recherche.")
     return result
@@ -157,7 +111,8 @@ def search(c, *args):
 
 
 class Mail:
-    def __init__(self, c, profile, account, db, confirm):
+    def __init__(self, c, profile, account, db, confirm, approve_read=None):
+        self.approve_read = approve_read
         self.c, self.profile, self.account, self.db, self.confirm = c, profile, account, db, confirm
         db.execute(
             "CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY, compte TEXT, genre TEXT, t INTEGER, data TEXT)"
@@ -209,9 +164,16 @@ class Mail:
         configured = self.profile.get("corbeille", "")
         if not trash and configured in fs and configured.upper() != "INBOX":
             trash = [configured]
-        reserved = {"trash", "corbeille", "deleted items", "bin", "deleted messages"} | {
-            t.casefold() for t in trash
+        reserved = {
+            name.casefold()
+            for name, flags in fs.items()
+            if "\\junk" in flags or "\\trash" in flags or "\\spam" in flags
         }
+        reserved.update(name.casefold() for name in trash)
+
+        def protected(name):
+            return name.casefold() in reserved or restricted_folder(name)
+
         if action == "dossiers":
             return dict(
                 dossiers=list(fs),
@@ -245,6 +207,7 @@ class Mail:
                 liste=key,
                 dossier=src,
                 total=len(matches),
+                avertissement=WARNING,
                 messages=[dict(uid=i, **data[i]) for i in ids],
             )
         if action == "annuler":
@@ -273,10 +236,26 @@ class Mail:
         data = headers(c, ids)
         ensure(all(data[i]["empreinte"] == expected[str(i)] for i in ids), "Le contenu a changé.")
         if action == "lire":
+            uid = ids[0]
+            info = {k: data[uid][k] for k in ("From", "Subject", "Date")}
+            if not self.approve_read or not self.approve_read(src, uid, info):
+                return {"etat": "lecture annulée"}
+            self.load(p["liste"], "liste")
             rows = ok(c.uid("FETCH", str(ids[0]), "(BODY.PEEK[]<0.1048576>)"))
-            raw = next(x[1] for x in rows if isinstance(x, tuple))
+            literals = [(idx, x) for idx, x in enumerate(rows) if isinstance(x, tuple)]
+            ensure(len(literals) == 1, "Réponse de lecture ambiguë.")
+            idx, (prefix, raw) = literals[0]
+            suffix = (
+                rows[idx + 1] if idx + 1 < len(rows) and isinstance(rows[idx + 1], bytes) else b""
+            )
+            ensure(
+                re.findall(rb"\bUID +(\d+)", prefix + b" " + suffix) == [str(uid).encode()],
+                "Message inattendu.",
+            )
             return dict(
-                **decode(raw, True),
+                **info,
+                extrait=excerpt(raw),
+                avertissement=WARNING,
                 limite="Extrait de 24 000 caractères, premier Mio du message uniquement.",
             )
         ensure(action in ("annuler", "deplacer", "corbeille"), "Action inconnue.")
@@ -287,7 +266,10 @@ class Mail:
             )
             dest = trash[0]
         else:
-            ensure(dest.casefold() not in reserved, "Utiliser la commande corbeille.")
+            ensure(
+                not protected(dest),
+                "Dossier spécial protégé. Pour la corbeille, utilisez corbeille.",
+            )
         ensure(
             src.casefold() != dest.casefold() and dest and clean(dest, 180) == dest,
             "Destination invalide.",
@@ -300,7 +282,7 @@ class Mail:
             b"MOVE" in ok(c.capability())[0].upper().split(), "MOVE indisponible. Aucun changement."
         )
         ensure(
-            len(trash) <= 1 and (action == "annuler" or src.casefold() not in reserved),
+            len(trash) <= 1 and (action == "annuler" or not protected(src)),
             "Utiliser annuler pour restaurer ce lot.",
         )
         if not self.confirm(src, dest, data, action == "corbeille", dest not in fs):

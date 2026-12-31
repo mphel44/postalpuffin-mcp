@@ -6,6 +6,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -81,8 +82,46 @@ class Tests(unittest.TestCase):
         self.f = Fake()
         self.db = sqlite3.connect(":memory:")
         self.addCleanup(self.db.close)
-        self.m = Mail(self.f, {}, "premier", self.db, lambda *a: True)
+        self.m = Mail(self.f, {}, "premier", self.db, lambda *a: True, lambda *a: True)
         self.key = self.m.run("rechercher")["liste"]
+
+    def test_header_failure_is_local(self):
+        from postalpuffin.content import UNREADABLE, BytesHeaderParser
+
+        parse = BytesHeaderParser.parsebytes
+
+        def fail_one(parser, raw):
+            if b"Lettre 1" in raw:
+                raise RecursionError
+            return parse(parser, raw)
+
+        with patch.object(BytesHeaderParser, "parsebytes", fail_one):
+            result = self.m.run("rechercher")
+            self.assertEqual([h["Subject"] for h in result["messages"]], ["Lettre 2", UNREADABLE])
+            self.assertEqual(
+                self.m.run("corbeille", liste=result["liste"], uids=[1])["etat"], "vérifié"
+            )
+
+    def test_deny_body(self):
+        self.m.approve_read = Mock(return_value=False)
+        self.f.calls.clear()
+        result = self.m.run("lire", liste=self.key, uid=1)
+        self.assertNotIn("extrait", result)
+        self.assertEqual(self.m.approve_read.call_args.args[2]["Subject"], "Lettre 1")
+        self.assertFalse(any("BODY.PEEK[]" in str(c) for c in self.f.calls))
+
+    def test_special_folders(self):
+        self.f.data["INBOX.Trash"] = {}
+        self.f.data["Junk"] = {}
+        self.f.data["Autre"] = {}
+        self.f.list = lambda: (
+            "OK",
+            [b'() "/" "INBOX"', b'() "." "INBOX.Trash"', b'() "/" "Junk"', b'(\\Junk) "/" "Autre"'],
+        )
+        for name in ("INBOX.Trash", "Junk", "Autre"):
+            with self.assertRaises(RuntimeError):
+                self.m.run("deplacer", liste=self.key, uids=[1], destination=name)
+        self.assertFalse(self.m.history())
 
     def test_restore(self):
         r = self.m.run("corbeille", liste=self.key, uids=[1, 2])

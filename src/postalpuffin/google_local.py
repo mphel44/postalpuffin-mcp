@@ -57,6 +57,20 @@ def validate(token):
     return token
 
 
+def revoke_refresh(vault, key):
+    saved = vault.get_password(SERVICE, key)
+    ensure(saved, "Jeton local absent. Révoquez l’accès depuis le compte Google.")
+    token = json.loads(saved)["refresh"]
+    response = httpx.post(
+        "https://oauth2.googleapis.com/revoke",
+        data={"token": token},
+        timeout=15,
+        trust_env=False,
+        follow_redirects=False,
+    )
+    ensure(response.status_code == 200, "Google n’a pas confirmé la révocation.")
+
+
 def authorize(cid, secret):
     state = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(64)
@@ -259,7 +273,7 @@ def setup(store, profiles, vault, fingerprint):
                 else "Connexion non finalisée. Vérifiez le JSON, le projet, le compte Google, Gmail API et le coffre Windows.",
             )
 
-    def forget():
+    def forget(revoke=False):
         name = alias.get().strip()
         current = profiles()
         p = current.get(name, {})
@@ -267,11 +281,24 @@ def setup(store, profiles, vault, fingerprint):
             return
         if messagebox.askyesno(
             "Déconnexion",
-            f"Retirer le profil local {name} et son jeton ? Le journal reste sur ce PC. Révoquez aussi l’accès dans votre compte Google.",
+            (
+                f"Révoquer chez Google pour {p['adresse']} et retirer le profil {name} du PC ? Cela peut retirer les autres autorisations de ce projet pour ce compte. Le journal reste sur le PC."
+                if revoke
+                else f"Retirer uniquement le profil local {name} et son jeton ? Le journal reste sur ce PC et l’accès Google reste autorisé."
+            ),
             default="no",
         ):
             key = fingerprint(p)
             v = vault()
+            if revoke:
+                try:
+                    revoke_refresh(v, key)
+                except Exception:
+                    messagebox.showerror(
+                        "Révocation non confirmée",
+                        "Le profil local est conservé. Vérifiez les autorisations dans votre compte Google avant de réessayer.",
+                    )
+                    return
             if v.get_password(SERVICE, key):
                 v.delete_password(SERVICE, key)
             del current[name]
@@ -282,4 +309,7 @@ def setup(store, profiles, vault, fingerprint):
         fill="x", pady=6
     )
     ttk.Button(box, text="Retirer cet alias Gmail du PC", command=forget).pack(anchor="w")
+    ttk.Button(
+        box, text="Révoquer chez Google et retirer cet alias", command=lambda: forget(True)
+    ).pack(anchor="w", pady=6)
     root.mainloop()

@@ -4,7 +4,8 @@ import base64
 import datetime as dt
 import re
 
-from postalpuffin.imap import Mail, clean, decode, ensure
+from postalpuffin.content import WARNING, excerpt, metadata, restricted_folder
+from postalpuffin.imap import Mail, ensure
 
 
 class Gmail(Mail):
@@ -34,9 +35,7 @@ class Gmail(Mail):
             },
         )
         ensure(msg["id"] == mid, "Message Gmail incohérent.")
-        fields = {h["name"].lower(): h["value"] for h in msg.get("payload", {}).get("headers", [])}
-        data = {k: clean(fields.get(k.lower(), "")) for k in ("From", "Subject", "Date")}
-        data["liste_diffusion"] = bool(fields.get("list-id") or fields.get("list-unsubscribe"))
+        data = metadata((h["name"], h["value"]) for h in msg.get("payload", {}).get("headers", []))
         return data, sorted(msg.get("labelIds", [])), msg.get("sizeEstimate", 0)
 
     def find(self, labels, p):
@@ -84,6 +83,7 @@ class Gmail(Mail):
         return dict(
             liste=ticket,
             dossier=name,
+            avertissement=WARNING,
             total_estime=page.get("resultSizeEstimate"),
             messages=messages,
         )
@@ -133,14 +133,19 @@ class Gmail(Mail):
             if action == "lire":
                 row = items[str(ids[0])]
                 mid = row["mid"]
-                _, flags, size = self.meta(mid)
+                info, flags, size = self.meta(mid)
                 ensure(
                     src in flags and 0 < size <= 8 * 1024 * 1024,
                     "Message déplacé ou supérieur à 8 Mio. Utilisez Gmail.",
                 )
+                if not self.approve_read or not self.approve_read(source, ids[0], info):
+                    return {"etat": "lecture annulée"}
+                self.load(p["liste"], "liste")
                 raw = self.request("messages/" + mid, {"format": "raw"})["raw"]
                 return dict(
-                    **decode(base64.urlsafe_b64decode(raw + "==="), True),
+                    **info,
+                    extrait=excerpt(base64.urlsafe_b64decode(raw + "===")),
+                    avertissement=WARNING,
                     limite="Extrait de 24 000 caractères maximum.",
                 )
             ensure(action in ("deplacer", "corbeille"), "Commande inconnue.")
@@ -153,8 +158,7 @@ class Gmail(Mail):
             create = dest not in labels
             if not trash:
                 ensure(
-                    dest.casefold() not in ("trash", "corbeille", "bin", "spam")
-                    and dest.casefold() != source.casefold(),
+                    not restricted_folder(dest) and dest.casefold() != source.casefold(),
                     "Destination non permise.",
                 )
                 if create:

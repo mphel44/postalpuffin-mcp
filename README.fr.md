@@ -56,6 +56,14 @@ Pour un autre client stdio, utilisez ce même exécutable sans argument. [Exempl
 - **deplacer** et **corbeille** acceptent 1 à 20 messages d’une même liste valable 15 minutes. Les numéros Gmail sont propres à cette liste. Le classement Gmail remplace le libellé source et conserve les autres. Pour confirmer une suppression, saisissez **CORBEILLE** dans la fenêtre locale.
 - **historique** affiche les 20 derniers lots. **annuler** tente de restaurer un lot vérifié si les messages et leurs identifiants ou libellés le permettent. Les dossiers créés restent en place. En cas d’interruption, vérifiez les deux dossiers avant toute nouvelle tentative. Le fournisseur peut vider automatiquement la corbeille.
 
+## Contrôles de lecture
+
+La fenêtre de recherche précise le dossier, la plage de dates, l’expéditeur et la pagination. Pour lire un message, le premier accord permet de vérifier ses en-têtes. Une deuxième fenêtre indique le compte, le dossier, le numéro, la date, l’adresse déclarée et l’objet. N’acceptez que le message demandé. L’expéditeur peut être usurpé. Les en-têtes illisibles sont signalés sans retirer le message de la liste.
+
+Le texte brut est privilégié. Le filtre ignore plusieurs formes courantes de texte masqué et omet les versions HTML avec feuille de style. Il ne reproduit pas le rendu d’un navigateur et ne peut pas garantir l’absence d’instructions trompeuses. Les encodages non pris en charge sont refusés. Les appels MCP ont un budget de quatre minutes, attente et confirmations comprises. Un délai dépassé ne garantit pas l’annulation des opérations déjà envoyées.
+
+L’écran Gmail propose le retrait local seul ou la révocation Google suivie du retrait local. La révocation peut affecter d’autres autorisations du même projet pour ce compte. Si Google ne la confirme pas, le profil est conservé.
+
 ## Données et tests
 
 Les profils et le journal résident dans `%LOCALAPPDATA%\PostalPuffin`. Les secrets Google et les mots de passe IMAP mémorisés passent par le coffre Windows. La connexion Google utilise temporairement une adresse de boucle locale. Votre assistant peut transmettre les résultats à son fournisseur. Ne communiquez jamais de secret dans le chat.

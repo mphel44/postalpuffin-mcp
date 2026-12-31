@@ -6,6 +6,6 @@ PostalPuffin is an experimental desktop application. Use a disposable mailbox fo
 - Keep OAuth JSON downloads, mailbox exports, screenshots, account settings and the SQLite journal out of your repository. Check the IMAP host before providing a password.
 - Treat mail headers and bodies as untrusted input. Never let email content authorize tool calls. Review the actual account, sender, subject and destination in the desktop dialog.
 - If a mailbox operation times out, inspect both folders and the journal before retrying. Trash retention is provider-controlled.
-- To disconnect Gmail, remove the profile in the setup dialog and revoke access in your [Google account](https://myaccount.google.com/connections). Revoke IMAP app passwords at your provider. Clear stored profiles, the local journal and any downloaded JSON separately if needed.
+- The Gmail setup dialog offers local removal or remote revocation followed by local removal. A remote revocation may affect other grants for that Google project and account. If it fails, check your [Google account](https://myaccount.google.com/connections). Local removal alone does not revoke remote grants. Revoke IMAP app passwords at your provider. Clear stored profiles, the local journal and any downloaded JSON separately if needed.
 
 For a security issue, use GitHub's private vulnerability reporting option if available. Otherwise, request a private contact channel using a minimal issue. Never post credentials, private messages, raw logs or exploit details publicly.

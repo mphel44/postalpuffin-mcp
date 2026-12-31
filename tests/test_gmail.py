@@ -31,7 +31,7 @@ class Tests(unittest.TestCase):
             base_url=google.BASE, transport=httpx.MockTransport(self.handler)
         )
         self.addCleanup(self.client.close)
-        self.m = Gmail(self.client, {}, "premier", self.db, lambda *a: True)
+        self.m = Gmail(self.client, {}, "premier", self.db, lambda *a: True, lambda *a: True)
 
     def handler(self, r):
         path = r.url.path.split("/me/")[1]
@@ -88,6 +88,27 @@ class Tests(unittest.TestCase):
         return self.m.run("rechercher", depuis="2026-03-01", expediteur="test@example.invalid")[
             "liste"
         ]
+
+    def test_read_denied_before_raw(self):
+        key = self.listing()
+        self.m.approve_read = Mock(return_value=False)
+        with patch.object(self.m, "request", wraps=self.m.request) as req:
+            result = self.m.run("lire", liste=key, uid=1)
+            self.assertNotIn("extrait", result)
+            self.assertFalse(any("raw" in str(c) for c in req.call_args_list))
+        self.assertEqual(self.m.approve_read.call_args.args[2]["From"], "test@example.invalid")
+
+    def test_revoke(self):
+        v = Mock()
+        v.get_password.return_value = json.dumps({"refresh": "demo"})
+        with patch.object(google.httpx, "post", return_value=Mock(status_code=200)) as send:
+            google.revoke_refresh(v, "profile")
+            self.assertEqual(send.call_args.kwargs["data"], {"token": "demo"})
+            self.assertEqual(send.call_args.args[0], "https://oauth2.googleapis.com/revoke")
+            send.return_value.status_code = 400
+            with self.assertRaises(RuntimeError):
+                google.revoke_refresh(v, "profile")
+            v.delete_password.assert_not_called()
 
     def test_read(self):
         key = self.listing()

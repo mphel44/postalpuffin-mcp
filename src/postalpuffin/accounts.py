@@ -13,6 +13,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
 
+from postalpuffin.content import clean
 from postalpuffin.imap import Mail, ensure
 
 base = Path(os.environ["LOCALAPPDATA"]) / "PostalPuffin"
@@ -211,6 +212,29 @@ def confirm(profile, src, dest, data, trash, create):
     return bool(result)
 
 
+def describe(action, params):
+    if action == "lire":
+        return f"Identifier le message #{params['uid']} par ses en-têtes. Une deuxième autorisation sera demandée avant de lire le corps."
+    if action != "rechercher":
+        return action
+    return (
+        f"Partager les en-têtes du dossier {clean(params.get('dossier', 'INBOX'), 512)}\n"
+        f"Expéditeur : {clean(params.get('expediteur') or 'tous')}\n"
+        f"Depuis : {clean(params.get('depuis') or 'début')} · Avant : {clean(params.get('avant') or 'fin')}\n"
+        f"Non lus uniquement : {'oui' if params.get('non_lus') else 'non'}\n"
+        f"Maximum : {params.get('nombre', 10)} · Décalage : {params.get('decalage', 0)}"
+    )
+
+
+def read_details(profile, folder, uid, info):
+    return (
+        f"{profile['nom']} · {profile['adresse']}\nDossier : {clean(folder, 512)} · #{uid}\n"
+        f"Expéditeur déclaré : {info['From']}\nObjet : {info['Subject']}\nDate : {info['Date']}\n\n"
+        "Autoriser la lecture et la transmission de cet extrait à votre assistant ? "
+        "Il peut contenir des codes ou des informations confidentielles."
+    )
+
+
 def execute(action, compte="yahoo", **params):
     db = profiles()
     if action == "comptes":
@@ -229,6 +253,15 @@ def execute(action, compte="yahoo", **params):
             def ui(*args):
                 return confirm(p, *args)
 
+            def approve_read(folder, uid, info):
+                return messagebox.askyesno(
+                    "PostalPuffin · Partager un extrait ?",
+                    read_details(p, folder, uid, info),
+                    default="no",
+                    parent=root,
+                )
+
+            details = describe(action, params)
             if action == "historique":
                 return Mail(None, p, key, conn, ui).history()
             if p.get("type") == "gmail":
@@ -237,15 +270,15 @@ def execute(action, compte="yahoo", **params):
 
                 if not messagebox.askyesno(
                     "Autoriser Gmail ?",
-                    f"{action} • {compte}\n{p['adresse']} via Gmail API",
+                    f"{details}\n{compte}\n{p['adresse']} via Gmail API",
                     default="no",
                     parent=root,
                 ):
                     return {"etat": "annulé"}
                 with connect(p, key, vault()) as client:
                     ensure(identity(client) == p["adresse"], "Compte inattendu. Reconnectez Gmail.")
-                    return Gmail(client, p, key, conn, ui).run(action, **params)
-            prompt = f"{action} • {compte}\n{p['adresse']} sur {p['serveur']}:{p['port']}"
+                    return Gmail(client, p, key, conn, ui, approve_read).run(action, **params)
+            prompt = f"{details}\n{compte}\n{p['adresse']} sur {p['serveur']}:{p['port']}"
             if p["coffre"]:
                 if not messagebox.askyesno(
                     "Autoriser l’accès IMAP ?", prompt, default="no", parent=root
@@ -267,7 +300,7 @@ def execute(action, compte="yahoo", **params):
             ) as c:
                 c.login(p["adresse"], password)
                 del password
-                return Mail(c, p, key, conn, ui).run(action, **params)
+                return Mail(c, p, key, conn, ui, approve_read).run(action, **params)
     finally:
         root.destroy()
 

@@ -229,7 +229,8 @@ class Tests(unittest.TestCase):
                 async with ClientSession(r, w) as s:
                     await s.initialize()
                     tools = await s.list_tools()
-                    self.assertEqual(len(tools.tools), 8)
+                    self.assertEqual(len(tools.tools), 9)
+                    self.assertIn("classer", {t.name for t in tools.tools})
                     result = await s.call_tool("comptes", {})
                     self.assertFalse(result.is_error)
                     self.assertEqual(json.loads(result.content[0].text), {"alias": []})

@@ -4,6 +4,7 @@ import base64
 import datetime as dt
 import re
 
+from postalpuffin import routing
 from postalpuffin.content import WARNING, excerpt, metadata, restricted_folder
 from postalpuffin.imap import Mail, ensure
 
@@ -92,9 +93,12 @@ class Gmail(Mail):
         if action == "historique":
             return self.history()
         labels = {item["name"]: item for item in self.request("labels")["labels"]}
+        targets = routing.gmail_targets(labels)
         if action == "dossiers":
             return dict(
                 dossiers=list(labels),
+                eligibles=targets,
+                classement=routing.permissions(self.rule_loader(), targets),
                 corbeilles=[n for n, label in labels.items() if label["id"] == "TRASH"],
                 move=True,
             )
@@ -148,7 +152,7 @@ class Gmail(Mail):
                     avertissement=WARNING,
                     limite="Extrait de 24 000 caractères maximum.",
                 )
-            ensure(action in ("deplacer", "corbeille"), "Commande inconnue.")
+            ensure(action in ("deplacer", "corbeille", "classer"), "Commande inconnue.")
             ensure(
                 src == "INBOX" or labels[source]["type"] == "user",
                 "Les modifications partent uniquement de INBOX ou d’un libellé personnel.",
@@ -186,11 +190,26 @@ class Gmail(Mail):
                 "Message modifié ou protégé. Vérifiez dans Gmail.",
             )
             data[int(i)] = h
-        if not self.confirm(source, dest, data, trash, create):
+        audit = {}
+        if action == "classer":
+            self.load(p["liste"], "liste")
+            ensure(not create and not trash and src == "INBOX", "Destination indisponible.")
+            audit = routing.authorize(
+                self.db,
+                self.account,
+                self.rule_loader(),
+                targets,
+                source,
+                dest,
+                len(items),
+                p.get("motif"),
+            )
+        elif not self.confirm(source, dest, data, trash, create):
             return {"etat": "annulé sans modification"}
         if not undo:
             self.load(p["liste"], "liste")
         entry = dict(
+            **audit,
             source=source,
             destination=dest,
             etat="à vérifier",

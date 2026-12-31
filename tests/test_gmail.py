@@ -110,6 +110,24 @@ class Tests(unittest.TestCase):
                 google.revoke_refresh(v, "profile")
             v.delete_password.assert_not_called()
 
+    def test_autonomous_gmail(self):
+        from postalpuffin.routing import validate
+
+        self.m.rule_loader = lambda: validate(["Achats", "To delete"], 20, "Achats")
+        self.m.confirm = Mock(return_value=False)
+        key = self.listing()
+        for dest in ("TRASH", "To delete", "Spam"):
+            with self.assertRaises(RuntimeError):
+                self.m.run("classer", liste=key, uids=[1], destination=dest, motif="Test")
+        self.assertFalse(self.posts)
+        result = self.m.run("classer", liste=key, uids=[1], destination="Achats", motif="Test")
+        self.assertEqual(result["etat"], "vérifié")
+        self.m.confirm.assert_not_called()
+        self.assertEqual(
+            self.m.run("annuler", lot=result["lot"])["etat"], "annulé sans modification"
+        )
+        self.m.confirm.assert_called_once()
+
     def test_read(self):
         key = self.listing()
         self.assertIn("from:test@example.invalid", self.query["q"])

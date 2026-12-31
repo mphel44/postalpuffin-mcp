@@ -4,7 +4,7 @@
 
 [English](README.md) · [Sécurité](SECURITY.md) · [Licence MIT](LICENSE)
 
-Un serveur MCP local pour rechercher, lire et classer des messages Gmail et IMAP. Une fenêtre Windows affiche chaque lot avant modification. Aucun outil d’envoi ou de purge de la corbeille.
+Un serveur MCP local pour rechercher, lire et classer des messages Gmail et IMAP. Une fenêtre Windows affiche chaque lot manuel. Le classement autonome est facultatif. Aucun outil d’envoi ou de purge de la corbeille.
 
 **Version 0.1.0 alpha pour Windows, Python 3.14 avec Tk.** Les tests utilisent des services simulés. Commencez avec une boîte de test avant de confier des données réelles au connecteur.
 
@@ -69,3 +69,16 @@ L’écran Gmail propose le retrait local seul ou la révocation Google suivie d
 Les profils et le journal résident dans `%LOCALAPPDATA%\PostalPuffin`. Les secrets Google et les mots de passe IMAP mémorisés passent par le coffre Windows. La connexion Google utilise temporairement une adresse de boucle locale. Votre assistant peut transmettre les résultats à son fournisseur. Ne communiquez jamais de secret dans le chat.
 
 Pour lancer les tests simulés sans boîte réelle, exécutez `uv run --locked python -I -X utf8 -m unittest discover -s tests -v`.
+
+### Lecture planifiée facultative
+
+Par défaut, la lecture demande un accord. Dans la déclaration MCP du projet de confiance, ajoutez par exemple `env = { POSTALPUFFIN_AUTO_READ = 'demo' }` avec les alias autorisés séparés par des virgules. Relancez le client. Retirez cette ligne pour restaurer les fenêtres.
+
+Tous les appels de ce processus pourront consulter dossiers, en-têtes, extraits de messages (y compris les codes confidentiels) et historique de ces profils sans validation locale. Le secret IMAP doit être mémorisé dans le coffre du même utilisateur Windows. Sans autorisation de classement, les modifications restent interactives et le client peut imposer ses propres validations. Le planificateur doit pouvoir lancer le serveur local en stdio.
+
+### Classement autonome facultatif
+
+1. Créez vos dossiers dans le webmail. Lancez `uv run puffin-accounts classement` et sélectionnez un compte. Cliquez sur les dossiers à autoriser. Choisissez éventuellement parmi eux un dossier de révision qui recevra les messages à écarter. Le nom est libre. Enregistrez chaque compte séparément.
+2. Dans la déclaration du serveur MCP de confiance, réunissez les deux réglages dans une seule ligne, par exemple `env = { POSTALPUFFIN_AUTO_READ = 'demo', POSTALPUFFIN_AUTO_MOVE = 'demo' }`. Relancez le client. Les secrets doivent être disponibles dans la même session Windows.
+3. Demandez à l’agent de consulter `dossiers`. Seul `classement.destinations` indique les destinations autorisées. `classement.revision` est un dossier ordinaire. Le nouvel outil `classer` exige un compte, une liste récente issue d’INBOX, 1 à 20 UID, une destination exacte et un motif générique enregistré dans le journal. Aucune création automatique. Le plafond par jour local et par compte est de 20 messages par défaut, réglable de 1 à 500. Les tentatives réservées avant une interruption comptent aussi.
+4. Pour désactiver le tri, désélectionnez tout et enregistrez. Les opérations manuelles de déplacement, de création, de corbeille et de restauration gardent leurs confirmations. Ne programmez pas ces opérations interactives.

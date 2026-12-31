@@ -10,9 +10,11 @@ import sqlite3
 import ssl
 import sys
 import tkinter as tk
+from contextlib import closing
 from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
 
+from postalpuffin import routing
 from postalpuffin.content import clean
 from postalpuffin.imap import Mail, ensure
 
@@ -235,6 +237,23 @@ def read_details(profile, folder, uid, info):
     )
 
 
+def background_read(action, alias):
+    """Only permit explicitly configured aliases and read-only tools in this client."""
+    aliases = {a.strip() for a in os.getenv("POSTALPUFFIN_AUTO_READ", "").split(",") if a.strip()}
+    return alias in aliases and action in {"dossiers", "rechercher", "lire", "historique"}
+
+
+def saved_password(key):
+    try:
+        secret = vault().get_password(service, key)
+    except Exception:
+        raise RuntimeError(
+            "Coffre Windows inaccessible dans cette session. Utilisez le compte Windows du propriétaire."
+        ) from None
+    ensure(secret, "Secret absent du coffre Windows. Réenregistrez le profil manuellement.")
+    return secret
+
+
 def execute(action, compte="yahoo", **params):
     db = profiles()
     if action == "comptes":
@@ -244,16 +263,34 @@ def execute(action, compte="yahoo", **params):
     )
     p = db[compte]
     key = fingerprint(p)
-    root = tk.Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
+    permitted = routing.enabled(compte)
+    if action == "classer":
+        ensure(permitted, "Classement autonome non activé pour ce compte.")
+        ensure(
+            params.get("destination") in routing.load_policy(base, key)["folders"],
+            "Destination non autorisée pour ce compte.",
+        )
+    automatic = action == "classer" or background_read(action, compte)
+    root = None
+    if not automatic:
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
     try:
-        with sqlite3.connect(base / "journal.sqlite3") as conn:
+        with closing(sqlite3.connect(base / "journal.sqlite3")) as conn:
+
+            def run_mail(engine, client):
+                mail = engine(client, p, key, conn, ui, approve_read)
+                if permitted:
+                    mail.rule_loader = lambda: routing.load_policy(base, key)
+                return mail.run(action, **params)
 
             def ui(*args):
-                return confirm(p, *args)
+                return not automatic and confirm(p, *args)
 
             def approve_read(folder, uid, info):
+                if automatic:
+                    return True
                 return messagebox.askyesno(
                     "PostalPuffin · Partager un extrait ?",
                     read_details(p, folder, uid, info),
@@ -268,7 +305,7 @@ def execute(action, compte="yahoo", **params):
                 from postalpuffin.gmail_api import Gmail
                 from postalpuffin.google_local import connect, identity
 
-                if not messagebox.askyesno(
+                if not automatic and not messagebox.askyesno(
                     "Autoriser Gmail ?",
                     f"{details}\n{compte}\n{p['adresse']} via Gmail API",
                     default="no",
@@ -277,14 +314,20 @@ def execute(action, compte="yahoo", **params):
                     return {"etat": "annulé"}
                 with connect(p, key, vault()) as client:
                     ensure(identity(client) == p["adresse"], "Compte inattendu. Reconnectez Gmail.")
-                    return Gmail(client, p, key, conn, ui, approve_read).run(action, **params)
+                    return run_mail(Gmail, client)
             prompt = f"{details}\n{compte}\n{p['adresse']} sur {p['serveur']}:{p['port']}"
-            if p["coffre"]:
+            if automatic:
+                ensure(
+                    p.get("coffre"),
+                    "Lecture automatique impossible sans secret enregistré dans le coffre Windows.",
+                )
+                password = saved_password(key)
+            elif p["coffre"]:
                 if not messagebox.askyesno(
                     "Autoriser l’accès IMAP ?", prompt, default="no", parent=root
                 ):
                     return {"etat": "annulé"}
-                password = vault().get_password(service, key)
+                password = saved_password(key)
             else:
                 password = simpledialog.askstring(
                     "PostalPuffin MCP",
@@ -300,9 +343,10 @@ def execute(action, compte="yahoo", **params):
             ) as c:
                 c.login(p["adresse"], password)
                 del password
-                return Mail(c, p, key, conn, ui, approve_read).run(action, **params)
+                return run_mail(Mail, c)
     finally:
-        root.destroy()
+        if root is not None:
+            root.destroy()
 
 
 def main():
@@ -312,6 +356,7 @@ def main():
         choices=[
             "gmail",
             "configurer",
+            "classement",
             "comptes",
             "dossiers",
             "liste",
@@ -339,6 +384,11 @@ def main():
         from postalpuffin import google_local
 
         google_local.setup(store, profiles, vault, fingerprint)
+        return
+    if action == "classement":
+        from postalpuffin.sorting_ui import setup_sorting
+
+        setup_sorting(base, profiles, fingerprint)
         return
     if action == "configurer":
         setup()

@@ -8,6 +8,7 @@ import re
 import secrets
 import time
 
+from postalpuffin import routing
 from postalpuffin.content import WARNING, clean, excerpt, restricted_folder, safe_headers
 
 
@@ -112,6 +113,7 @@ def search(c, *args):
 
 class Mail:
     def __init__(self, c, profile, account, db, confirm, approve_read=None):
+        self.rule_loader = lambda: routing.validate([], 20, "")
         self.approve_read = approve_read
         self.c, self.profile, self.account, self.db, self.confirm = c, profile, account, db, confirm
         db.execute(
@@ -174,9 +176,12 @@ class Mail:
         def protected(name):
             return name.casefold() in reserved or restricted_folder(name)
 
+        targets = routing.imap_targets(fs, configured)
         if action == "dossiers":
             return dict(
                 dossiers=list(fs),
+                eligibles=targets,
+                classement=routing.permissions(self.rule_loader(), targets),
                 corbeilles=trash,
                 move=b"MOVE" in ok(c.capability())[0].upper().split(),
             )
@@ -258,7 +263,7 @@ class Mail:
                 avertissement=WARNING,
                 limite="Extrait de 24 000 caractères, premier Mio du message uniquement.",
             )
-        ensure(action in ("annuler", "deplacer", "corbeille"), "Action inconnue.")
+        ensure(action in ("annuler", "deplacer", "corbeille", "classer"), "Action inconnue.")
         if action == "corbeille":
             ensure(
                 len(trash) == 1 and trash[0].upper() != "INBOX",
@@ -285,11 +290,25 @@ class Mail:
             len(trash) <= 1 and (action == "annuler" or not protected(src)),
             "Utiliser annuler pour restaurer ce lot.",
         )
-        if not self.confirm(src, dest, data, action == "corbeille", dest not in fs):
+        audit = {}
+        if action == "classer":
+            self.load(p["liste"], "liste")
+            audit = routing.authorize(
+                self.db,
+                self.account,
+                self.rule_loader(),
+                targets,
+                src,
+                dest,
+                len(ids),
+                p.get("motif"),
+            )
+        elif not self.confirm(src, dest, data, action == "corbeille", dest not in fs):
             return {"etat": "annulé sans modification"}
         if action != "annuler":
             self.load(p["liste"], "liste")
         entry = dict(
+            **audit,
             source=src,
             destination=dest,
             validite_source=v,
@@ -299,7 +318,7 @@ class Mail:
         )
         ref = self.save("lot", entry)
         try:
-            if dest not in fs:
+            if action == "deplacer" and dest not in fs:
                 ok(c.create(quote(wire(dest))))
             ensure(select(c, src, True) == v, "Source modifiée.")
             ensure(headers(c, ids) == data, "Messages modifiés.")

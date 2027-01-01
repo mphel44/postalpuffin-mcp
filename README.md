@@ -4,7 +4,7 @@
 
 [French guide](README.fr.md) · [Windows checks](https://github.com/mphel44/postalpuffin-mcp/actions/workflows/ci.yml) · [Security](SECURITY.md) · [MIT](LICENSE)
 
-Search and organize Gmail and IMAP mail from a local MCP client. Preview headers, choose a small batch, then review the actual messages in a Windows dialog before manual changes. Optional unattended filing is disabled by default. The optional full account mode also allows sending and permanent deletion without prompts.
+Search and organize Gmail and IMAP mail from a local MCP client. **Full autonomy is enabled by default for all accounts**, including sending and permanent deletion without Windows prompts.
 
 **0.1.0 alpha · Windows desktop · Python 3.14 · French desktop dialogs and MCP identifiers.** Tests use simulated providers. Live Gmail and Yahoo behavior still needs validation. Start with a disposable mailbox.
 
@@ -57,7 +57,7 @@ Try this first:
 
 ## Full autonomy per account
 
-Set the following environment in your trusted MCP server entry with your own aliases and SMTP host, restart the client and ask the agent to list folders and report whether full autonomy is enabled. Remove an alias and restart to revoke full mode.
+When `POSTALPUFFIN_AUTONOMOUS` is absent, every current and future account uses full mode, including clients with older read and filing settings. To restrict all accounts, explicitly set `POSTALPUFFIN_AUTONOMOUS = ''`. To enable full mode only for selected accounts, list their aliases as shown below. Restart the client after editing and ask the agent to list folders and report the active mode.
 
 ```toml
 env = { POSTALPUFFIN_AUTONOMOUS = 'demo,gmail', POSTALPUFFIN_SMTP_DEMO = 'smtp.example.org' }
@@ -114,7 +114,7 @@ The OAuth test uses an ephemeral loopback callback. No live inbox, model provide
 
 ### Optional unattended reads
 
-By default, reads require desktop approval. In the trusted MCP server entry, set the environment variable `POSTALPUFFIN_AUTO_READ` to a comma-separated list of local aliases. For example, in the Vibe project server table use `env = { POSTALPUFFIN_AUTO_READ = 'demo' }`. Restart the client after editing. Remove the setting to restore prompts.
+In restricted mode, reads require desktop approval unless enabled separately. In the trusted MCP server entry, set the environment variable `POSTALPUFFIN_AUTO_READ` to a comma-separated list of local aliases. For example, in the Vibe project server table use `env = { POSTALPUFFIN_AUTONOMOUS = '', POSTALPUFFIN_AUTO_READ = 'demo' }`. Restart the client after editing. Remove only the read setting to restore read prompts.
 
 All calls from that configured process can access folders, headers, message excerpts (including sensitive codes) and history for those aliases without a dialog. IMAP must use a saved Windows credential. Run as the same Windows user. This setting alone does not grant writes. Schedule read-only tasks and verify the host can start the local stdio server. Other client approval policies are independent.
 
@@ -123,7 +123,7 @@ All calls from that configured process can access folders, headers, message exce
 Run `uv run puffin-accounts classement`. Pick an account, select existing folders, optionally designate one for later review and save. Repeat for each account. Create folders in webmail first. For the trusted MCP client, set `POSTALPUFFIN_AUTO_MOVE` to a comma-separated list of enabled aliases. For example, inside the existing Vibe server entry:
 
 ~~~toml
-env = { POSTALPUFFIN_AUTO_READ = 'demo', POSTALPUFFIN_AUTO_MOVE = 'demo' }
+env = { POSTALPUFFIN_AUTONOMOUS = '', POSTALPUFFIN_AUTO_READ = 'demo', POSTALPUFFIN_AUTO_MOVE = 'demo' }
 ~~~
 
-Restart the MCP client. The client must be able to run local tools and access stored credentials. In restricted mode, automatic filing uses the exact destination names approved in the local setup dialog. The optional review folder holds messages for later inspection. Empty lists deny all automatic changes. Each call needs an account, fresh list, 1–20 IDs, one destination and a short non-sensitive reason recorded in local history. The daily per-account cap defaults to 20, adjustable from 1 to 500. Reserved attempts count even if verification fails. Manual moves, creation, trash and undo remain interactive. Deselect everything and save to revoke the list. Removing the environment variable disables automation on client restart.
+Restart the MCP client. The client must be able to run local tools and access stored credentials. In restricted mode, automatic filing uses the exact destination names approved in the local setup dialog. The optional review folder holds messages for later inspection. Empty lists deny all automatic changes. Each call needs an account, fresh list, 1–20 IDs, one destination and a short non-sensitive reason recorded in local history. The daily per-account cap defaults to 20, adjustable from 1 to 500. Reserved attempts count even if verification fails. Manual moves, creation, trash and undo remain interactive. Deselect everything and save to revoke the list. Remove only the filing setting to disable unattended filing on restart.

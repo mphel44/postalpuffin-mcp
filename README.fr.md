@@ -4,7 +4,7 @@
 
 [English](README.md) · [Sécurité](SECURITY.md) · [Licence MIT](LICENSE)
 
-Un serveur MCP local pour rechercher, lire et classer des messages Gmail et IMAP. Une fenêtre Windows affiche chaque lot manuel. Le classement autonome est facultatif. Le mode autonome intégral permet aussi l’envoi et la suppression définitive ciblée.
+Un serveur MCP local pour rechercher, lire et classer des messages Gmail et IMAP. **L’autonomie intégrale est activée par défaut pour tous les comptes**, y compris l’envoi et la suppression définitive ciblée sans confirmation Windows.
 
 **Version 0.1.0 alpha pour Windows, Python 3.14 avec Tk.** Les tests utilisent des services simulés. Commencez avec une boîte de test avant de confier des données réelles au connecteur.
 
@@ -51,7 +51,7 @@ Pour un autre client stdio, utilisez ce même exécutable sans argument. [Exempl
 
 ## Mode autonome intégral par compte
 
-Pour autoriser toutes les opérations sans fenêtre Windows, ajoutez cette ligne dans la déclaration du serveur MCP de confiance, en remplaçant les alias et le serveur SMTP par vos valeurs, puis redémarrez le client.
+Si `POSTALPUFFIN_AUTONOMOUS` est absente, tous les comptes actuels et futurs disposent de l’autonomie intégrale, y compris avec les anciens réglages de lecture et de classement. Pour restreindre tous les comptes, définissez explicitement `POSTALPUFFIN_AUTONOMOUS = ''`. Pour réserver l’autonomie intégrale à certains comptes, indiquez leurs alias dans la déclaration du serveur MCP puis relancez le client.
 
 ```toml
 env = { POSTALPUFFIN_AUTONOMOUS = 'demo,gmail', POSTALPUFFIN_SMTP_DEMO = 'smtp.example.org' }
@@ -72,14 +72,14 @@ IMAP nécessite un secret mémorisé dans le coffre Windows. Pour envoyer, défi
 - Pour purger la corbeille, recherchez dans le dossier Corbeille puis utilisez `modifier(operation="supprimer_definitivement")` par lots de 1 à 20 UID. Recherchez à nouveau depuis le début après chaque lot. IMAP exige UIDPLUS ou IMAP4rev2 et cible uniquement les UID choisis. La purge est irréversible. Seuls les déplacements ordinaires, classements et mises à la corbeille vérifiés restent candidats à `annuler`. Le fournisseur peut purger lui-même les messages.
 - `historique` accepte nombre (1 à 100, défaut 20) et decalage (≥0). Un état accepté indique que le fournisseur a accepté la commande. Les codes `PARAMETRES`, `REFUS` et `ECHEC` indiquent respectivement une erreur de paramètres, un contrôle refusé ou un autre échec. Pour `INCERTAIN`, `DELAI` ou `INTERRUPTION`, vérifiez le journal et la boîte avant toute répétition. Délai MCP de 240 secondes.
 
-## Utilisation en mode standard
+## Utilisation en mode restreint
 
 - **comptes**, **dossiers** et **rechercher** permettent d’explorer une boîte par date, expéditeur et statut de lecture. Les pages contiennent 1 à 100 en-têtes. Indiquez toujours l’alias dans `compte`, qui vaut `yahoo` par défaut.
 - **lire** renvoie un extrait limité à 24 000 caractères. IMAP lit le premier Mio. Gmail peut télécharger le message brut avec pièces jointes pour une taille estimée jusqu’à 8 Mio.
 - **deplacer** et **corbeille** acceptent 1 à 20 messages d’une même liste valable 15 minutes. Les numéros Gmail sont propres à cette liste. Le classement Gmail remplace le libellé source et conserve les autres. Pour confirmer une suppression, saisissez **CORBEILLE** dans la fenêtre locale.
 - **historique** affiche les 20 derniers lots. **annuler** tente de restaurer un lot vérifié si les messages et leurs identifiants ou libellés le permettent. Les dossiers créés restent en place. En cas d’interruption, vérifiez les deux dossiers avant toute nouvelle tentative. Le fournisseur peut vider automatiquement la corbeille.
 
-## Contrôles de lecture en mode standard
+## Contrôles de lecture en mode restreint
 
 La fenêtre de recherche précise le dossier, la plage de dates, l’expéditeur et la pagination. Pour lire un message, le premier accord permet de vérifier ses en-têtes. Une deuxième fenêtre indique le compte, le dossier, le numéro, la date, l’adresse déclarée et l’objet. N’acceptez que le message demandé. L’expéditeur peut être usurpé. Les en-têtes illisibles sont signalés sans retirer le message de la liste.
 
@@ -95,13 +95,13 @@ Pour lancer les tests simulés sans boîte réelle, exécutez `uv run --locked p
 
 ### Lecture planifiée facultative
 
-Par défaut, la lecture demande un accord. Dans la déclaration MCP du projet de confiance, ajoutez par exemple `env = { POSTALPUFFIN_AUTO_READ = 'demo' }` avec les alias autorisés séparés par des virgules. Relancez le client. Retirez cette ligne pour restaurer les fenêtres.
+En mode restreint, la lecture demande un accord par défaut. Dans la déclaration MCP du projet de confiance, ajoutez par exemple `env = { POSTALPUFFIN_AUTONOMOUS = '', POSTALPUFFIN_AUTO_READ = 'demo' }` avec les alias autorisés séparés par des virgules. Relancez le client. Retirez uniquement POSTALPUFFIN_AUTO_READ pour restaurer les fenêtres de lecture.
 
 Tous les appels de ce processus pourront consulter dossiers, en-têtes, extraits de messages (y compris les codes confidentiels) et historique de ces profils sans validation locale. Le secret IMAP doit être mémorisé dans le coffre du même utilisateur Windows. Sans autorisation de classement, les modifications restent interactives et le client peut imposer ses propres validations. Le planificateur doit pouvoir lancer le serveur local en stdio.
 
 ### Classement autonome restreint
 
 1. Créez vos dossiers dans le webmail. Lancez `uv run puffin-accounts classement` et sélectionnez un compte. Cliquez sur les dossiers à autoriser. Choisissez éventuellement parmi eux un dossier de révision qui recevra les messages à écarter. Le nom est libre. Enregistrez chaque compte séparément.
-2. Dans la déclaration du serveur MCP de confiance, réunissez les deux réglages dans une seule ligne, par exemple `env = { POSTALPUFFIN_AUTO_READ = 'demo', POSTALPUFFIN_AUTO_MOVE = 'demo' }`. Relancez le client. Les secrets doivent être disponibles dans la même session Windows.
+2. Dans la déclaration du serveur MCP de confiance, réunissez les deux réglages dans une seule ligne, par exemple `env = { POSTALPUFFIN_AUTONOMOUS = '', POSTALPUFFIN_AUTO_READ = 'demo', POSTALPUFFIN_AUTO_MOVE = 'demo' }`. Relancez le client. Les secrets doivent être disponibles dans la même session Windows.
 3. Demandez à l’agent de consulter `dossiers`. Seul `classement.destinations` indique les destinations autorisées. `classement.revision` est un dossier ordinaire. Le nouvel outil `classer` exige un compte, une liste récente issue d’INBOX, 1 à 20 UID, une destination exacte et un motif générique enregistré dans le journal. Aucune création automatique. Le plafond par jour local et par compte est de 20 messages par défaut, réglable de 1 à 500. Les tentatives réservées avant une interruption comptent aussi.
 4. Pour désactiver le tri, désélectionnez tout et enregistrez. Les opérations manuelles de déplacement, de création, de corbeille et de restauration gardent leurs confirmations. Ne programmez pas ces opérations interactives.

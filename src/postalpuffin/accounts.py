@@ -277,8 +277,9 @@ def execute(action, compte="yahoo", **params):
     )
     p = db[compte]
     key = fingerprint(p)
-    full = compte in {
-        x.strip() for x in os.getenv("POSTALPUFFIN_AUTONOMOUS", "").split(",") if x.strip()
+    aliases = os.getenv("POSTALPUFFIN_AUTONOMOUS")
+    full = aliases is None or compte in {
+        alias.strip() for alias in aliases.split(",") if alias.strip()
     }
     permitted = full or routing.enabled(compte)
     if action == "classer" and not full:

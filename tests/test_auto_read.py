@@ -27,7 +27,9 @@ class AutoReadTests(unittest.TestCase):
         self.vault = Mock()
         self.vault.get_password.return_value = "fixture"
         for ctx in (
-            patch.dict(os.environ, POSTALPUFFIN_AUTO_READ="demo,second"),
+            patch.dict(
+                os.environ, POSTALPUFFIN_AUTO_READ="demo,second", POSTALPUFFIN_AUTONOMOUS=""
+            ),
             patch.object(accounts, "base", Path(tmp.name)),
             patch.object(accounts, "profiles", return_value={"demo": self.profile}),
             patch.object(accounts, "vault", return_value=self.vault),
@@ -36,6 +38,22 @@ class AutoReadTests(unittest.TestCase):
         ):
             ctx.start()
             self.addCleanup(ctx.stop)
+
+    def test_default_autonomy(self):
+        os.environ.pop("POSTALPUFFIN_AUTONOMOUS")
+        os.environ.pop("POSTALPUFFIN_AUTO_READ")
+        os.environ.pop("POSTALPUFFIN_AUTO_MOVE", None)
+        self.assertTrue(accounts.execute("dossiers", "demo")["autonome"])
+        ticket = accounts.execute("rechercher", "demo")["liste"]
+        result = accounts.execute("corbeille", "demo", liste=ticket, uids=[1])
+        self.assertEqual(result["etat"], "vérifié")
+
+    def test_default_with_legacy_settings(self):
+        os.environ.pop("POSTALPUFFIN_AUTONOMOUS")
+        os.environ["POSTALPUFFIN_AUTO_MOVE"] = "demo"
+        self.assertTrue(accounts.execute("dossiers", "demo")["autonome"])
+        os.environ["POSTALPUFFIN_AUTONOMOUS"] = ""
+        self.assertFalse(accounts.execute("dossiers", "demo")["autonome"])
 
     def test_silent_reads(self):
         self.assertIn("INBOX", accounts.execute("dossiers", "demo")["dossiers"])

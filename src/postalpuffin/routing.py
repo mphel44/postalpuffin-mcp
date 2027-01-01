@@ -128,7 +128,7 @@ def reserve(db, key, limit, count):
             )
 
 
-def authorize(db, key, policy, targets, source, destination, count, motif):
+def authorize(db, key, policy, targets, source, destination, count, motif, simulation=False):
     if (
         not policy
         or source != "INBOX"
@@ -139,5 +139,17 @@ def authorize(db, key, policy, targets, source, destination, count, motif):
         )
     if not isinstance(motif, str) or not clean(motif, 200) or not 1 <= count <= 20:
         raise RuntimeError("Indiquez un motif et sélectionnez 1 à 20 messages.")
-    reserve(db, key, policy["limit"], count)
+    if simulation:
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='move_budget'"
+        ).fetchone():
+            row = db.execute(
+                "SELECT used FROM move_budget WHERE account=? AND day=?",
+                (key, dt.date.today().isoformat()),
+            ).fetchone()
+            count += row[0] if row else 0
+        if count > policy["limit"]:
+            raise RuntimeError("Plafond quotidien de classement dépassé.")
+    else:
+        reserve(db, key, policy["limit"], count)
     return dict(automatique=True, motif=clean(motif, 200))

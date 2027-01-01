@@ -218,11 +218,18 @@ def describe(action, params):
     if action == "lire":
         return f"Identifier le message #{params['uid']} par ses en-têtes. Une deuxième autorisation sera demandée avant de lire le corps."
     if action != "rechercher":
-        return action
+        return (
+            action
+            + "\n"
+            + clean(
+                str({k: v for k, v in params.items() if k not in {"pieces", "texte", "liste"}}), 500
+            )
+        )
     return (
         f"Partager les en-têtes du dossier {clean(params.get('dossier', 'INBOX'), 512)}\n"
         f"Expéditeur : {clean(params.get('expediteur') or 'tous')}\n"
         f"Depuis : {clean(params.get('depuis') or 'début')} · Avant : {clean(params.get('avant') or 'fin')}\n"
+        f"Autres filtres : {clean(str({k: params[k] for k in ('objet', 'domaine', 'destinataire', 'contenu', 'curseur') if params.get(k)}), 600)}\n"
         f"Non lus uniquement : {'oui' if params.get('non_lus') else 'non'}\n"
         f"Maximum : {params.get('nombre', 10)} · Décalage : {params.get('decalage', 0)}"
     )
@@ -240,7 +247,14 @@ def read_details(profile, folder, uid, info):
 def background_read(action, alias):
     """Only permit explicitly configured aliases and read-only tools in this client."""
     aliases = {a.strip() for a in os.getenv("POSTALPUFFIN_AUTO_READ", "").split(",") if a.strip()}
-    return alias in aliases and action in {"dossiers", "rechercher", "lire", "historique"}
+    return alias in aliases and action in {
+        "dossiers",
+        "rechercher",
+        "lire",
+        "historique",
+        "compter",
+        "rechercher_multi",
+    }
 
 
 def saved_password(key):
@@ -263,14 +277,17 @@ def execute(action, compte="yahoo", **params):
     )
     p = db[compte]
     key = fingerprint(p)
-    permitted = routing.enabled(compte)
-    if action == "classer":
+    full = compte in {
+        x.strip() for x in os.getenv("POSTALPUFFIN_AUTONOMOUS", "").split(",") if x.strip()
+    }
+    permitted = full or routing.enabled(compte)
+    if action == "classer" and not full:
         ensure(permitted, "Classement autonome non activé pour ce compte.")
         ensure(
             params.get("destination") in routing.load_policy(base, key)["folders"],
             "Destination non autorisée pour ce compte.",
         )
-    automatic = action == "classer" or background_read(action, compte)
+    automatic = full or action in {"classer", "historique"} or background_read(action, compte)
     root = None
     if not automatic:
         root = tk.Tk()
@@ -283,10 +300,19 @@ def execute(action, compte="yahoo", **params):
                 mail = engine(client, p, key, conn, ui, approve_read)
                 if permitted:
                     mail.rule_loader = lambda: routing.load_policy(base, key)
-                return mail.run(action, **params)
+                mail.autonomous = full
+                mail.approve_operation = lambda summary: (
+                    full
+                    or messagebox.askyesno(
+                        "PostalPuffin · " + compte, summary, default="no", parent=root
+                    )
+                )
+                if engine is Mail:
+                    mail.password = password
+                return mail.dispatch(action, params)
 
             def ui(*args):
-                return not automatic and confirm(p, *args)
+                return full or (not automatic and confirm(p, *args))
 
             def approve_read(folder, uid, info):
                 if automatic:
@@ -300,7 +326,9 @@ def execute(action, compte="yahoo", **params):
 
             details = describe(action, params)
             if action == "historique":
-                return Mail(None, p, key, conn, ui).history()
+                return Mail(None, p, key, conn, ui).history(
+                    params.get("nombre", 20), params.get("decalage", 0)
+                )
             if p.get("type") == "gmail":
                 from postalpuffin.gmail_api import Gmail
                 from postalpuffin.google_local import connect, identity
@@ -319,7 +347,7 @@ def execute(action, compte="yahoo", **params):
             if automatic:
                 ensure(
                     p.get("coffre"),
-                    "Lecture automatique impossible sans secret enregistré dans le coffre Windows.",
+                    "Accès autonome impossible sans secret enregistré dans le coffre Windows.",
                 )
                 password = saved_password(key)
             elif p["coffre"]:
@@ -342,7 +370,6 @@ def execute(action, compte="yahoo", **params):
                 p["serveur"], p["port"], ssl_context=ssl.create_default_context(), timeout=25
             ) as c:
                 c.login(p["adresse"], password)
-                del password
                 return run_mail(Mail, c)
     finally:
         if root is not None:
@@ -423,7 +450,12 @@ def cli():
             if type(ex) is RuntimeError
             else "Échec de la commande. Vérifiez le profil, le serveur, les paramètres et le journal avant de réessayer."
         )
-        print(json.dumps({"erreur": msg}, ensure_ascii=False))
+        code = "ECHEC"
+        if type(ex) is RuntimeError:
+            code = "REFUS"
+        elif isinstance(ex, (KeyError, ValueError, TypeError)):
+            code = "PARAMETRES"
+        print(json.dumps({"erreur": msg, "code": code}, ensure_ascii=False))
         sys.exit(1)
 
 

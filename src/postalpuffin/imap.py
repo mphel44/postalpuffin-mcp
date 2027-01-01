@@ -1,5 +1,3 @@
-"""Opérations IMAP. Aucune commande d'envoi ou de purge."""
-
 import base64
 import datetime as dt
 import hashlib
@@ -72,7 +70,7 @@ def folders(c):
     return result
 
 
-def headers(c, ids):
+def headers(c, ids, extended=True):
     result = {}
     for start in range(0, len(ids), 30):
         seq = ",".join(map(str, ids[start : start + 30]))
@@ -80,7 +78,9 @@ def headers(c, ids):
             c.uid(
                 "FETCH",
                 seq,
-                "(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID LIST-ID LIST-UNSUBSCRIBE)])",
+                "(UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID LIST-ID LIST-UNSUBSCRIBE TO CC REPLY-TO)])"
+                if extended
+                else "(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID LIST-ID LIST-UNSUBSCRIBE)])",
             )
         )
         for index, row in enumerate(rows):
@@ -97,6 +97,10 @@ def headers(c, ids):
             uid = int(match[1])
             ensure(uid not in result, "Réponse IMAP ambiguë.")
             result[uid] = safe_headers(row[1])
+            flags = re.search(rb"\bFLAGS \(([^)]*)\)", row[0] + b" " + tail)
+            if flags:
+                values = flags[1].lower().split()
+                result[uid].update(lu=rb"\seen" in values, favori=rb"\flagged" in values)
             result[uid]["empreinte"] = hashlib.sha256(row[1]).hexdigest()
     ensure(set(result) == set(ids), "Messages modifiés ou indisponibles. Relancez la recherche.")
     return result
@@ -108,10 +112,52 @@ def select(c, folder, write=False):
 
 
 def search(c, *args):
-    return [int(i) for i in ok(c.uid("SEARCH", None, *args))[0].split()]
+    rows = ok(c.uid("SEARCH", None, *args))
+    ensure(rows and all(isinstance(row, bytes) for row in rows), "Réponse SEARCH incomplète.")
+    values = [int(i) for row in rows for i in row.split()]
+    ensure(all(i > 0 for i in values), "UID invalide.")
+    return sorted(set(values))
 
 
 class Mail:
+    autonomous = False
+    gmail = False
+    password = None
+
+    def dispatch(self, action, p):
+        from postalpuffin.operations import operate, survey
+
+        if action in {"compter", "rechercher_multi"}:
+            return survey(self, action, p)
+        if action == "classer" and self.autonomous:
+            action = "deplacer"
+        if action in {
+            "dossiers",
+            "annuler",
+            "lire",
+            "corbeille",
+            "classer",
+            "deplacer",
+            "rechercher",
+        }:
+            result = self.run(action, **p)
+            if action == "dossiers":
+                result["autonome"] = self.autonomous
+            return result
+        return operate(self, action, p)
+
+    def cursor(self, p, source):
+        filters = {k: v for k, v in p.items() if v and k not in {"curseur", "nombre", "decalage"}}
+        state = dict(source=source, filters=filters)
+        if p.get("curseur"):
+            old = self.load(p["curseur"], "curseur")
+            ensure(
+                not p.get("decalage") and old["source"] == source and old["filters"] == filters,
+                "Curseur incompatible avec cette recherche.",
+            )
+            return old
+        return state
+
     def __init__(self, c, profile, account, db, confirm, approve_read=None):
         self.rule_loader = lambda: routing.validate([], 20, "")
         self.approve_read = approve_read
@@ -119,7 +165,9 @@ class Mail:
         db.execute(
             "CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY, compte TEXT, genre TEXT, t INTEGER, data TEXT)"
         )
-        db.execute("DELETE FROM journal WHERE genre='liste' AND t<?", (time.time() - 900,))
+        db.execute(
+            "DELETE FROM journal WHERE genre IN ('liste','curseur') AND t<?", (time.time() - 900,)
+        )
         db.commit()
 
     def save(self, genre, data, ident=None):
@@ -137,15 +185,16 @@ class Mail:
             (self.account, ident, genre),
         ).fetchone()
         ensure(
-            row and (genre != "liste" or time.time() - row[1] < 900),
+            row and (genre not in ("liste", "curseur") or time.time() - row[1] < 900),
             "Référence inconnue, expirée ou autre compte.",
         )
         return json.loads(row[0])
 
-    def history(self):
+    def history(self, nombre=20, decalage=0):
+        ensure(1 <= nombre <= 100 and decalage >= 0, "Pagination invalide.")
         rows = self.db.execute(
-            "SELECT id,t,data FROM journal WHERE compte=? AND genre='lot' ORDER BY rowid DESC LIMIT 20",
-            (self.account,),
+            "SELECT id,t,data FROM journal WHERE compte=? AND genre='lot' ORDER BY rowid DESC LIMIT ? OFFSET ?",
+            (self.account, nombre, decalage),
         )
         result = []
         for i, t, d in rows:
@@ -160,7 +209,7 @@ class Mail:
     def run(self, action, **p):
         c = self.c
         if action == "historique":
-            return self.history()
+            return self.history(**p)
         fs = folders(c)
         trash = [f for f in fs if "\\trash" in fs[f]]
         configured = self.profile.get("corbeille", "")
@@ -200,10 +249,32 @@ class Mail:
                 s = p["expediteur"]
                 ensure(s.isascii() and len(s) <= 160, "Utiliser une adresse ASCII pour le filtre.")
                 args.extend(["FROM", quote(s)])
+            for key, op in [
+                ("objet", "SUBJECT"),
+                ("contenu", "BODY"),
+                ("destinataire", "TO"),
+                ("domaine", "FROM"),
+            ]:
+                if p.get(key):
+                    value = p[key]
+                    if key == "domaine":
+                        ensure(re.fullmatch(r"[a-zA-Z0-9.-]+", value), "Domaine invalide.")
+                        value = "@" + value
+                    ensure(len(value) <= 200, "Filtre trop long.")
+                    args.extend([op, quote(value)])
             if p.get("non_lus"):
                 args.append("UNSEEN")
+            state = self.cursor(p, [src, v])
+            if "before" in state:
+                args.extend(["UID", "1:" + str(state["before"] - 1)])
+            if any(not a.isascii() for a in args):
+                args = ["CHARSET", "UTF-8", *(a.encode() for a in args)]
             matches = search(c, *(args or ["ALL"]))
+            if "before" in state:
+                matches = [i for i in matches if i < state["before"]]
             ids = matches[::-1][offset : offset + n]
+            more = offset + n < len(matches)
+            cursor = self.save("curseur", dict(state, before=ids[-1])) if more else None
             data = headers(c, ids)
             key = self.save(
                 "liste", dict(src=src, v=v, ids={i: h.pop("empreinte") for i, h in data.items()})
@@ -212,12 +283,19 @@ class Mail:
                 liste=key,
                 dossier=src,
                 total=len(matches),
+                tronque=more,
+                curseur_suivant=cursor,
                 avertissement=WARNING,
                 messages=[dict(uid=i, **data[i]) for i in ids],
             )
         if action == "annuler":
             lot = self.load(p["lot"], "lot")
-            ensure(lot["etat"] == "vérifié" and not lot.get("annulation_de"), "Lot non annulable.")
+            ensure(
+                lot["etat"] == "vérifié"
+                and not lot.get("operation")
+                and not lot.get("annulation_de"),
+                "Lot non annulable.",
+            )
             src, dest = lot["destination"], lot["source"]
             ensure(
                 dest in fs and select(c, dest) == lot["validite_source"],
@@ -239,7 +317,12 @@ class Mail:
             dest = p.get("destination", "")
         ensure(src in fs and select(c, src) == v, "Dossier modifié. Recommencer.")
         data = headers(c, ids)
-        ensure(all(data[i]["empreinte"] == expected[str(i)] for i in ids), "Le contenu a changé.")
+        if not all(data[i]["empreinte"] == expected[str(i)] for i in ids):
+            # Tickets and undo records from the original release omit To, Cc and Reply-To.
+            legacy = headers(c, ids, extended=False)
+            ensure(
+                all(legacy[i]["empreinte"] == expected[str(i)] for i in ids), "Le contenu a changé."
+            )
         if action == "lire":
             uid = ids[0]
             info = {k: data[uid][k] for k in ("From", "Subject", "Date")}
@@ -272,7 +355,7 @@ class Mail:
             dest = trash[0]
         else:
             ensure(
-                not protected(dest),
+                not protected(dest) or p.get("special") == "spam",
                 "Dossier spécial protégé. Pour la corbeille, utilisez corbeille.",
             )
         ensure(
@@ -287,10 +370,11 @@ class Mail:
             b"MOVE" in ok(c.capability())[0].upper().split(), "MOVE indisponible. Aucun changement."
         )
         ensure(
-            len(trash) <= 1 and (action == "annuler" or not protected(src)),
+            len(trash) <= 1
+            and (action == "annuler" or p.get("special") == "restaurer" or not protected(src)),
             "Utiliser annuler pour restaurer ce lot.",
         )
-        audit = {}
+        audit = {"motif": clean(p["motif"], 200)} if p.get("motif") else {}
         if action == "classer":
             self.load(p["liste"], "liste")
             audit = routing.authorize(
@@ -302,13 +386,26 @@ class Mail:
                 dest,
                 len(ids),
                 p.get("motif"),
+                p.get("simulation", False),
             )
-        elif not self.confirm(src, dest, data, action == "corbeille", dest not in fs):
+        elif not p.get("simulation") and not self.confirm(
+            src, dest, data, action == "corbeille", dest not in fs
+        ):
             return {"etat": "annulé sans modification"}
         if action != "annuler":
             self.load(p["liste"], "liste")
+        if p.get("simulation"):
+            return dict(
+                etat="simulation",
+                source=src,
+                destination=dest,
+                uids=list(data),
+                creation=dest not in fs,
+            )
         entry = dict(
             **audit,
+            autonome=self.autonomous,
+            operation=p.get("special"),
             source=src,
             destination=dest,
             validite_source=v,
@@ -351,6 +448,7 @@ class Mail:
         except Exception:
             return dict(
                 lot=ref,
+                code="INCERTAIN",
                 etat="Opération possiblement partielle. Vérifier les deux dossiers avant toute nouvelle action.",
                 correspondances_recues=len(entry.get("nouveaux", {})),
             )

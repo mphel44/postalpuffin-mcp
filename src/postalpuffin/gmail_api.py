@@ -1,15 +1,15 @@
-"""Adaptateur Gmail par message. Aucun envoi ni purge."""
-
 import base64
 import datetime as dt
 import re
 
 from postalpuffin import routing
-from postalpuffin.content import WARNING, excerpt, metadata, restricted_folder
+from postalpuffin.content import WARNING, clean, excerpt, metadata, restricted_folder
 from postalpuffin.imap import Mail, ensure
 
 
 class Gmail(Mail):
+    gmail = True
+
     def request(self, path, params=None, body=None):
         if body is None:
             r = self.c.get(path, params=params)
@@ -32,7 +32,17 @@ class Gmail(Mail):
             "messages/" + mid,
             {
                 "format": "metadata",
-                "metadataHeaders": ["From", "Date", "Subject", "List-Id", "List-Unsubscribe"],
+                "metadataHeaders": [
+                    "From",
+                    "Date",
+                    "Subject",
+                    "List-Id",
+                    "List-Unsubscribe",
+                    "Message-ID",
+                    "To",
+                    "Cc",
+                    "Reply-To",
+                ],
             },
         )
         ensure(msg["id"] == mid, "Message Gmail incohérent.")
@@ -41,8 +51,8 @@ class Gmail(Mail):
 
     def find(self, labels, p):
         name = p.get("dossier", "INBOX")
-        ensure(name in labels, "Libellé absent. Consultez dossiers.")
-        src = labels[name]["id"]
+        ensure(name in labels or name == "@archives", "Libellé absent. Consultez dossiers.")
+        src = labels[name]["id"] if name in labels else ""
         n, skip = p.get("nombre", 10), p.get("decalage", 0)
         ensure(
             1 <= n <= 100 and 0 <= skip <= 5000,
@@ -58,6 +68,20 @@ class Gmail(Mail):
             sender = p["expediteur"]
             ensure(re.fullmatch(r"[\w.+@-]{1,160}", sender), "Utilisez une adresse ou un domaine.")
             q.append("from:" + sender)
+        for key, prefix in [
+            ("objet", "subject:"),
+            ("contenu", ""),
+            ("domaine", "from:@"),
+            ("destinataire", "to:"),
+        ]:
+            if p.get(key):
+                value = p[key]
+                ensure(re.fullmatch(r'[^"\\\x00-\x1f]{1,200}', value), "Filtre invalide.")
+                if key == "domaine":
+                    ensure(re.fullmatch(r"[a-zA-Z0-9.-]+", value), "Domaine invalide.")
+                    q.append(prefix + value)
+                else:
+                    q.append(prefix + '"' + value + '"')
         if p.get("non_lus"):
             q.append("is:unread")
         query = {
@@ -65,24 +89,39 @@ class Gmail(Mail):
             "q": " ".join(q),
             "includeSpamTrash": "true" if src in ("TRASH", "SPAM") else "false",
         }
-        found = []
-        while True:
+        if not src:
+            del query["labelIds"]
+            query["q"] += " -in:inbox -in:sent -in:drafts"
+        state = self.cursor(p, src)
+        if state.get("token"):
+            query["pageToken"] = state["token"]
+        found = list(state.get("rest", []))
+        page = {"nextPageToken": state.get("token")}
+        while len(found) < skip + n and (not state.get("rest") or page.get("nextPageToken")):
             query["maxResults"] = min(500, skip + n - len(found))
             page = self.request("messages", query)
             found.extend(m["id"] for m in page.get("messages", []))
             if len(found) >= skip + n or not page.get("nextPageToken"):
                 break
+            ensure(query.get("pageToken") != page["nextPageToken"], "Page Gmail répétée.")
             query["pageToken"] = page["nextPageToken"]
         ids = {}
         messages = []
         for i, mid in enumerate(found[skip : skip + n], 1):
             h, flags, _ = self.meta(mid)
-            ensure(src in flags, "Libellés modifiés. Recommencez.")
+            ensure(not src or src in flags, "Libellés modifiés. Recommencez.")
             ids[i] = dict(mid=mid, flags=flags)
-            messages.append(dict(uid=i, **h))
+            messages.append(dict(uid=i, lu="UNREAD" not in flags, favori="STARRED" in flags, **h))
+        rest = found[skip + n :]
+        token = page.get("nextPageToken")
+        cursor = (
+            self.save("curseur", dict(state, token=token, rest=rest)) if token or rest else None
+        )
         ticket = self.save("liste", dict(src=src, name=name, ids=ids))
         return dict(
             liste=ticket,
+            tronque=bool(cursor),
+            curseur_suivant=cursor,
             dossier=name,
             avertissement=WARNING,
             total_estime=page.get("resultSizeEstimate"),
@@ -91,12 +130,13 @@ class Gmail(Mail):
 
     def run(self, action, **p):
         if action == "historique":
-            return self.history()
+            return self.history(**p)
         labels = {item["name"]: item for item in self.request("labels")["labels"]}
         targets = routing.gmail_targets(labels)
         if action == "dossiers":
             return dict(
                 dossiers=list(labels),
+                archives="@archives" if "@archives" not in labels else None,
                 eligibles=targets,
                 classement=routing.permissions(self.rule_loader(), targets),
                 corbeilles=[n for n, label in labels.items() if label["id"] == "TRASH"],
@@ -108,7 +148,9 @@ class Gmail(Mail):
         if undo:
             previous = self.load(p["lot"], "lot")
             ensure(
-                previous["etat"] == "vérifié" and not previous.get("annulation_de"),
+                previous["etat"] == "vérifié"
+                and not previous.get("operation")
+                and not previous.get("annulation_de"),
                 "Lot non annulable.",
             )
             source, dest = previous["destination"], previous["source"]
@@ -120,7 +162,7 @@ class Gmail(Mail):
         else:
             listing = self.load(p["liste"], "liste")
             source, src = listing["name"], listing["src"]
-            ensure(labels.get(source, {}).get("id") == src, "Libellé modifié.")
+            ensure(labels.get(source, {}).get("id", "") == src, "Libellé modifié.")
             ids = [p["uid"]] if action == "lire" else p["uids"]
             ensure(
                 1 <= len(ids) <= 20
@@ -139,7 +181,7 @@ class Gmail(Mail):
                 mid = row["mid"]
                 info, flags, size = self.meta(mid)
                 ensure(
-                    src in flags and 0 < size <= 8 * 1024 * 1024,
+                    (not src or src in flags) and 0 < size <= 8 * 1024 * 1024,
                     "Message déplacé ou supérieur à 8 Mio. Utilisez Gmail.",
                 )
                 if not self.approve_read or not self.approve_read(source, ids[0], info):
@@ -154,7 +196,7 @@ class Gmail(Mail):
                 )
             ensure(action in ("deplacer", "corbeille", "classer"), "Commande inconnue.")
             ensure(
-                src == "INBOX" or labels[source]["type"] == "user",
+                src in {"", "INBOX"} or labels[source]["type"] == "user",
                 "Les modifications partent uniquement de INBOX ou d’un libellé personnel.",
             )
             trash = action == "corbeille"
@@ -190,7 +232,7 @@ class Gmail(Mail):
                 "Message modifié ou protégé. Vérifiez dans Gmail.",
             )
             data[int(i)] = h
-        audit = {}
+        audit = {"motif": clean(p["motif"], 200)} if p.get("motif") else {}
         if action == "classer":
             self.load(p["liste"], "liste")
             ensure(not create and not trash and src == "INBOX", "Destination indisponible.")
@@ -203,13 +245,19 @@ class Gmail(Mail):
                 dest,
                 len(items),
                 p.get("motif"),
+                p.get("simulation", False),
             )
-        elif not self.confirm(source, dest, data, trash, create):
+        elif not p.get("simulation") and not self.confirm(source, dest, data, trash, create):
             return {"etat": "annulé sans modification"}
         if not undo:
             self.load(p["liste"], "liste")
+        if p.get("simulation"):
+            return dict(
+                etat="simulation", source=source, destination=dest, uids=list(data), creation=create
+            )
         entry = dict(
             **audit,
+            autonome=self.autonomous,
             source=source,
             destination=dest,
             etat="à vérifier",
@@ -264,6 +312,7 @@ class Gmail(Mail):
         except Exception:
             return dict(
                 lot=ref,
+                code="INCERTAIN",
                 etat="Opération possiblement partielle. Vérifiez Gmail avant de continuer.",
                 verifies=entry["verifies"],
             )

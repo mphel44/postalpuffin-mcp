@@ -246,6 +246,76 @@ class Tests(unittest.TestCase):
         self.thread.join()
         self.assertEqual(seen, [400, 200])
 
+    def test_gmail_actions(self):
+        self.m.approve_operation = lambda summary: True
+
+        def change(op, folder="INBOX", **kwargs):
+            key = self.m.run("rechercher", dossier=folder)["liste"]
+            result = self.m.dispatch("modifier", dict(liste=key, uids=[1], operation=op, **kwargs))
+            self.assertEqual(result["etat"], "accepté")
+
+        change("lu")
+        change("favori")
+        change("ajouter_libelle", destination="Achats")
+        self.assertEqual(self.flags["abc"], ["INBOX", "L1", "STARRED"])
+        change("archiver")
+        self.assertEqual(self.flags["abc"], ["L1", "STARRED"])
+        self.flags["abc"] = ["TRASH"]
+        change("restaurer", "TRASH")
+        self.assertEqual(self.flags["abc"], ["INBOX"])
+
+    def test_archive_and_restore(self):
+        self.flags["abc"] = ["UNREAD"]
+        original = self.m.request
+
+        def request(path, params=None, body=None):
+            if path == "messages":
+                self.assertNotIn("labelIds", params)
+                self.assertIn("-in:inbox", params["q"])
+                return {"messages": [{"id": "abc"}]}
+            return original(path, params, body)
+
+        self.m.approve_operation = lambda summary: True
+        with patch.object(self.m, "request", side_effect=request):
+            page = self.m.run("rechercher", dossier="@archives")
+            self.assertEqual(self.m.run("lire", liste=page["liste"], uid=1)["extrait"], "Bonjour")
+            self.m.dispatch("modifier", dict(liste=page["liste"], uids=[1], operation="restaurer"))
+        self.assertIn("INBOX", self.flags["abc"])
+
+    def test_gmail_cursor(self):
+        request = self.m.request
+
+        def pages(path, params=None):
+            if path == "messages":
+                if params.get("pageToken") == "next":
+                    return {"messages": [{"id": "def"}]}
+                return {"messages": [{"id": "abc"}], "nextPageToken": "next"}
+            return request(path, params)
+
+        with patch.object(self.m, "request", side_effect=pages):
+            first = self.m.run("rechercher", nombre=1)
+            second = self.m.run("rechercher", nombre=1, curseur=first["curseur_suivant"])
+            self.assertFalse(second["tronque"])
+            self.assertEqual(self.m.load(second["liste"], "liste")["ids"]["1"]["mid"], "def")
+
+    def test_gmail_compose(self):
+        self.m.profile = {"adresse": "test@example.invalid"}
+        self.m.approve_operation = Mock(return_value=True)
+        with patch.object(self.m, "request", return_value={"id": "created"}) as request:
+            for op, path in [("envoyer", "messages/send"), ("brouillon", "drafts")]:
+                result = self.m.dispatch(
+                    "rediger",
+                    dict(operation=op, texte="Essai", destinataires=["abc@example.invalid"]),
+                )
+                self.assertEqual(result["id"], "created")
+                self.assertEqual(request.call_args.args[0], path)
+            self.m.approve_operation.return_value = False
+            self.assertEqual(
+                self.m.dispatch("rediger", dict(operation="brouillon", texte="Test"))["etat"],
+                "annulé",
+            )
+            self.assertEqual(request.call_count, 2)
+
     def test_incomplete(self):
         with self.assertRaises(RuntimeError):
             google.validate({"access_token": "x", "refresh_token": "r", "scope": "openid"})

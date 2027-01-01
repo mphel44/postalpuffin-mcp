@@ -58,7 +58,9 @@ class Fake:
         d = self.data[self.folder]
         if op == "SEARCH":
             ids = sorted(d)
-            if args[1] == "UID":
+            if args[1] == "UID" and args[2].startswith("1:"):
+                ids = [i for i in ids if i <= int(args[2][2:])]
+            elif args[1] == "UID":
                 ids = [i for i in ids if str(i) in args[2].split(",")]
             return "OK", [" ".join(map(str, ids)).encode()]
         if op == "FETCH":
@@ -229,7 +231,7 @@ class Tests(unittest.TestCase):
                 async with ClientSession(r, w) as s:
                     await s.initialize()
                     tools = await s.list_tools()
-                    self.assertEqual(len(tools.tools), 9)
+                    self.assertEqual(len(tools.tools), 15)
                     self.assertIn("classer", {t.name for t in tools.tools})
                     result = await s.call_tool("comptes", {})
                     self.assertFalse(result.is_error)

@@ -87,9 +87,19 @@ def metadata(items):
             key = key.lower()
             if key in ("list-id", "list-unsubscribe"):
                 result["liste_diffusion"] = True
-            if key not in ("from", "subject", "date"):
+            if key not in (
+                "from",
+                "subject",
+                "date",
+                "message-id",
+                "list-id",
+                "list-unsubscribe",
+                "to",
+                "cc",
+                "reply-to",
+            ):
                 continue
-            field = key.title()
+            field = {"message-id": "Message-ID", "list-id": "List-ID"}.get(key, key.title())
             if key in seen or len(value) > 8192:
                 result[field] = UNREADABLE
             else:

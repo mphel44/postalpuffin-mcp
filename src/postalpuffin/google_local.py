@@ -15,6 +15,7 @@ from authlib.integrations.httpx_client import OAuth2Client
 
 from postalpuffin.imap import ensure
 
+FULL_SCOPE = "https://mail.google.com/"
 SCOPE = "https://www.googleapis.com/auth/gmail.modify"
 TOKEN = "https://oauth2.googleapis.com/token"
 AUTH = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -47,13 +48,13 @@ def oauth(cid, secret, **kwargs):
     )
 
 
-def validate(token):
+def validate(token, scope=SCOPE):
     ensure(
         token.get("access_token") and token.get("refresh_token"),
         "Autorisation incomplète. Reconnectez le compte Gmail.",
     )
     if "scope" in token:
-        ensure(SCOPE in token["scope"].split(), "Droit Gmail manquant. Reconnectez le compte.")
+        ensure(scope in token["scope"].split(), "Droit Gmail manquant. Reconnectez le compte.")
     return token
 
 
@@ -71,7 +72,7 @@ def revoke_refresh(vault, key):
     ensure(response.status_code == 200, "Google n’a pas confirmé la révocation.")
 
 
-def authorize(cid, secret):
+def authorize(cid, secret, scope=SCOPE):
     state = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(64)
     answer = {}
@@ -107,7 +108,7 @@ def authorize(cid, secret):
     with HTTPServer(("127.0.0.1", 0), Callback) as server:
         server.timeout = 1
         host = f"127.0.0.1:{server.server_port}"
-        with oauth(cid, secret, scope=SCOPE, redirect_uri="http://" + host + "/") as client:
+        with oauth(cid, secret, scope=scope, redirect_uri="http://" + host + "/") as client:
             url, _ = client.create_authorization_url(
                 AUTH,
                 state=state,
@@ -126,7 +127,8 @@ def authorize(cid, secret):
                     code=answer["code"],
                     code_verifier=verifier,
                     grant_type="authorization_code",
-                )
+                ),
+                scope,
             )
 
 
@@ -197,9 +199,14 @@ def setup(store, profiles, vault, fingerprint):
     alias.pack(fill="x", pady=5)
     ttk.Label(
         box,
-        text="Le droit gmail.modify permet aussi l’envoi. PostalPuffin MCP n’expose aucun outil d’envoi.\nLe secret client et le jeton de renouvellement seront placés dans le coffre Windows.\nAprès avoir choisi le JSON, terminez dans le navigateur sous quatre minutes.",
+        text="Le droit gmail.modify permet aussi l’envoi. La suppression définitive exige le droit complet.\nLe secret client et le jeton de renouvellement seront placés dans le coffre Windows.\nAprès avoir choisi le JSON, terminez dans le navigateur sous quatre minutes.",
         padding=(0, 8),
     ).pack(anchor="w")
+
+    complete = tk.BooleanVar()
+    ttk.Checkbutton(
+        box, text="Accès complet Gmail (suppression définitive incluse)", variable=complete
+    ).pack()
 
     def start():
         try:
@@ -218,8 +225,10 @@ def setup(store, profiles, vault, fingerprint):
             cid, secret = client_file(path)
             from concurrent.futures import ThreadPoolExecutor
 
+            scope = FULL_SCOPE if complete.get() else SCOPE
+
             def login():
-                token = authorize(cid, secret)
+                token = authorize(cid, secret, scope)
                 with api(token["access_token"]) as client:
                     return token, identity(client)
 

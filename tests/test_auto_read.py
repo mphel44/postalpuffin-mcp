@@ -145,3 +145,124 @@ class AutoReadTests(unittest.TestCase):
         for name in ("corbeille", "annuler", "deplacer"):
             with self.assertRaisesRegex(AssertionError, "unexpected UI"):
                 accounts.execute(name, "demo")
+
+    @patch.dict(os.environ, POSTALPUFFIN_AUTONOMOUS="demo")
+    def test_full_mode(self):
+        def run(action, **p):
+            return accounts.execute(action, "demo", **p)
+
+        self.assertTrue(run("dossiers")["autonome"])
+        ticket = run("rechercher")["liste"]
+        selection = dict(liste=ticket, uids=[1])
+        for action, args in [
+            ("deplacer", dict(destination="Test")),
+            ("classer", dict(destination="Test", motif="tri")),
+            ("corbeille", {}),
+        ]:
+            self.assertEqual(
+                run(action, **selection, simulation=True, **args)["etat"], "simulation"
+            )
+        self.assertFalse(run("historique"))
+        self.assertNotIn("Test", self.fake.data)
+        first = run("classer", **selection, destination="Été", motif="tri")
+        self.assertEqual(first["etat"], "vérifié")
+        self.assertIn("Été", run("dossiers")["dossiers"])
+        self.assertEqual(run("annuler", lot=first["lot"])["etat"], "vérifié")
+        result = run("corbeille", liste=ticket, uids=[2])
+        self.assertEqual(result["etat"], "vérifié")
+        self.assertEqual(len(run("historique", nombre=1, decalage=1)), 1)
+        self.assertEqual(run("annuler", lot=result["lot"])["etat"], "vérifié")
+        self.assertEqual(run("gerer_dossier", operation="creer", nom="Projet")["etat"], "accepté")
+        self.assertIn("Projet", self.fake.data)
+
+    @patch.dict(os.environ, POSTALPUFFIN_AUTONOMOUS="another")
+    def test_full_mode_scoped(self):
+        with self.assertRaisesRegex(AssertionError, "unexpected UI"):
+            accounts.execute("corbeille", "demo")
+
+    def test_simulation_budget(self):
+        key = self.allow(limit=1)
+        args = dict(liste=key, uids=[1], destination="À supprimer", motif="test")
+        accounts.execute("classer", "demo", simulation=True, **args)
+        self.assertEqual(accounts.execute("classer", "demo", **args)["etat"], "vérifié")
+
+    def test_search_pages(self):
+        def run(action, **p):
+            return accounts.execute(action, "demo", **p)
+
+        self.fake.data["INBOX"] = {i: self.fake.data["INBOX"][1] for i in range(1, 1006)}
+        original = self.fake.uid
+
+        def multiline(op, *args):
+            if op == "SEARCH":
+                return "OK", [
+                    b" ".join(str(i).encode() for i in range(1, 1001)),
+                    b"1001 1002 1003 1004 1005",
+                ]
+            return original(op, *args)
+
+        self.fake.uid = multiline
+        page = run("rechercher", nombre=5)
+        self.assertEqual(page["total"], 1005)
+        self.assertTrue(page["tronque"])
+        cursor = page["curseur_suivant"]
+        self.assertEqual(run("rechercher", curseur=cursor)["messages"][0]["uid"], 1000)
+        with self.assertRaises(RuntimeError):
+            run("rechercher", curseur=cursor, objet="autre")
+        self.fake.uid = original
+        self.assertEqual(run("compter")["groupes"], {"example.invalid": 1005})
+        pages = run("rechercher_multi", dossiers=["INBOX", "Archives"])
+        self.assertEqual([x["total"] for x in pages], [1005, 0])
+
+    @patch.dict(
+        os.environ, POSTALPUFFIN_AUTONOMOUS="demo", POSTALPUFFIN_SMTP_DEMO="smtp.example.invalid"
+    )
+    def test_smtp_and_attachments(self):
+        from email.message import EmailMessage
+
+        msg = EmailMessage()
+        msg["From"] = "source@example.invalid"
+        msg["Reply-To"] = "reply@example.invalid"
+        msg["Subject"] = "Objet"
+        msg["Message-ID"] = "<1@example.invalid>"
+        msg.set_content("Bonjour")
+        msg.add_attachment(
+            b"abc", maintype="application", subtype="octet-stream", filename="demo.txt"
+        )
+        self.fake.data["INBOX"][1] = msg.as_bytes()
+        ticket = accounts.execute("rechercher", "demo")["liste"]
+        args = dict(liste=ticket, uid=1)
+        self.assertEqual(
+            accounts.execute("pieces_jointes", "demo", numero=1, **args)["base64"], "YWJj"
+        )
+        with patch("smtplib.SMTP_SSL") as smtp:
+            send = smtp.return_value.__enter__.return_value.send_message
+            send.return_value = {}
+            result = accounts.execute("rediger", "demo", operation="repondre", texte="Test", **args)
+            self.assertEqual(result["etat"], "accepté")
+            self.assertEqual(str(send.call_args.args[0]["To"]), "reply@example.invalid")
+            self.assertEqual(str(send.call_args.args[0]["In-Reply-To"]), "<1@example.invalid>")
+
+    @patch.dict(os.environ, POSTALPUFFIN_AUTONOMOUS="demo")
+    def test_purge_uid_only(self):
+        def run(action, **p):
+            return accounts.execute(action, "demo", **p)
+
+        with self.assertRaises(RuntimeError):
+            run(
+                "modifier",
+                operation="supprimer_definitivement",
+                liste=run("rechercher")["liste"],
+                uids=[1],
+            )
+        self.fake.data["Bin"][8] = self.fake.data["INBOX"][1]
+        ticket = run("rechercher", dossier="Bin")["liste"]
+        original = self.fake.uid
+        self.fake.uid = Mock(
+            side_effect=lambda op, *args: (
+                ("OK", []) if op in {"STORE", "EXPUNGE"} else original(op, *args)
+            )
+        )
+        result = run("modifier", operation="supprimer_definitivement", liste=ticket, uids=[8])
+        self.assertEqual(result["etat"], "accepté")
+        self.fake.uid.assert_called_with("EXPUNGE", "8")
